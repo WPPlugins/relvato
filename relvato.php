@@ -3,7 +3,7 @@
  * Plugin Name:       Relvato — Continuous Monitoring
  * Plugin URI:        https://www.relvato.com/platforms/wordpress
  * Description:       After every WordPress, plugin, theme or WooCommerce update, Relvato automatically re-tests key pages, checkout, forms, security and speed.
- * Version:           1.77.2
+ * Version:           1.78.0
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * WC requires at least: 8.0
@@ -24,7 +24,7 @@ if ( defined( 'RELVATO_VERSION' ) ) {
 	return; // 1.68.0: another copy of Relvato is already active (two copies in two plugin folders).
 }
 
-define( 'RELVATO_VERSION', '1.77.2' );
+define( 'RELVATO_VERSION', '1.78.0' );
 define( 'RELVATO_DEBOUNCE_SECONDS', 60 ); // Batch update storms into one dispatch.
 // Relvato app origin — used before the plugin is connected (the Connect link).
 // Once connected, the endpoint from the connect token is preferred. Overridable via a define.
@@ -916,6 +916,54 @@ final class Relvato_Plugin {
 			}
 		}
 		return array( 'unexplained' => array_slice( $unexplained, 0, 50 ), 'hidden' => array_slice( $hidden, 0, 50 ), 'security_disabled' => array_slice( $disabled, 0, 20 ) );
+	}
+
+	/**
+	 * 1.78.0: PHP in wp-content/plugins that isn't a plugin WordPress can list — a folder (or a loose file) with no plugin
+	 * header. WordPress never shows it in the Plugins screen, so code planted there stays out of sight; a hacked site in
+	 * the wild had its loader in "background-image-cropper". A leftover of a half-deleted plugin looks the same, which
+	 * is why it's reported for the owner to check, by folder name, PHP file count and the newest file's date.
+	 * $all = get_plugins(). Bounded: 20 folders, 2,000 entries walked per folder.
+	 */
+	public function headerless_plugin_dirs( $all, $dir ) {
+		$dir    = rtrim( str_replace( '\\', '/', (string) $dir ), '/' );
+		$listed = array();
+		foreach ( array_keys( (array) $all ) as $file ) {
+			$listed[ false === strpos( $file, '/' ) ? $file : strtok( $file, '/' ) ] = true;
+		}
+		$out   = array();
+		$names = is_dir( $dir ) ? scandir( $dir ) : false;
+		foreach ( is_array( $names ) ? $names : array() as $name ) {
+			if ( count( $out ) >= 20 ) { break; }
+			if ( '.' === $name || '..' === $name || 'index.php' === strtolower( $name ) || isset( $listed[ $name ] ) ) { continue; }
+			$path = $dir . '/' . $name;
+			if ( is_file( $path ) ) {
+				if ( preg_match( '/\.(php\d?|phtml|phar|pht|inc)$/i', $name ) ) {
+					$out[] = array( 'dir' => $name, 'php_files' => 1, 'modified' => gmdate( 'c', (int) filemtime( $path ) ) );
+				}
+				continue;
+			}
+			if ( ! is_dir( $path ) ) { continue; }
+			$count  = 0;
+			$newest = 0;
+			$seen   = 0;
+			try {
+				$it = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $path, FilesystemIterator::SKIP_DOTS ), RecursiveIteratorIterator::LEAVES_ONLY );
+				foreach ( $it as $f ) {
+					if ( ++$seen > 2000 ) { break; }
+					if ( $this->is_runnable_file( $f->getPathname(), $f->getFilename() ) ) {
+						$count++;
+						$newest = max( $newest, (int) $f->getMTime() );
+					}
+				}
+			} catch ( \Exception $e ) {
+				continue;
+			}
+			if ( $count > 0 ) {
+				$out[] = array( 'dir' => $name, 'php_files' => $count, 'modified' => gmdate( 'c', $newest ) );
+			}
+		}
+		return $out;
 	}
 
 	/* --------------------- Version snapshot (for from→to reporting) --------------------- */
@@ -3046,6 +3094,116 @@ final class Relvato_Plugin {
 		}
 	}
 
+	/**
+	 * 1.78.0 "Sign everyone out" (offered by Relvato during quarantine and after a compromise finding; applied here by an
+	 * administrator who can edit users). Ends every session of every account that can edit the site — administrators,
+	 * editors, authors, contributors, shop managers — or of every account when $everyone, except the administrator's
+	 * own session in this browser; then revokes the application passwords they ticked. Works with any session store
+	 * (WP_Session_Tokens). Can't be undone: everyone simply signs in again. Returns the counts, or an error.
+	 */
+	public function sign_out_everyone( array $revoke, bool $everyone ): array {
+		if ( ! class_exists( 'WP_Session_Tokens' ) || ! current_user_can( 'edit_users' ) ) {
+			return array( 'error' => __( 'You are not allowed to sign other users out.', 'relvato' ) );
+		}
+		$me   = get_current_user_id();
+		$keep = wp_get_session_token();
+		$ids  = get_users( array( 'capability__in' => array( 'edit_posts' ), 'fields' => 'ID', 'number' => 2000 ) );
+		if ( $everyone ) {
+			// Accounts with a stored session (WordPress's own store) — customers and subscribers included.
+			$ids = array_merge( $ids, get_users( array( 'meta_key' => 'session_tokens', 'meta_compare' => 'EXISTS', 'fields' => 'ID', 'number' => 20000 ) ) ); // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- one administrator click, after a hack
+		}
+		$sessions = 0;
+		$users    = 0;
+		foreach ( array_unique( array_map( 'intval', array_merge( $ids, array( $me ) ) ) ) as $uid ) {
+			$manager = WP_Session_Tokens::get_instance( $uid );
+			$before  = count( (array) $manager->get_all() );
+			if ( $uid === $me ) {
+				$manager->destroy_others( $keep );
+				$ended = max( 0, $before - 1 );
+			} else {
+				$manager->destroy_all();
+				$ended = $before;
+			}
+			$sessions += $ended;
+			$users    += $ended > 0 ? 1 : 0;
+		}
+		$revoked = 0;
+		if ( class_exists( 'WP_Application_Passwords' ) ) {
+			foreach ( array_slice( $revoke, 0, 100 ) as $pair ) {
+				$parts = explode( ':', (string) $pair, 2 );
+				$uid   = (int) $parts[0];
+				$uuid  = isset( $parts[1] ) ? (string) $parts[1] : '';
+				if ( $uid <= 0 || ! preg_match( '/^[0-9a-f-]{36}$/i', $uuid ) || ! current_user_can( 'edit_user', $uid ) ) {
+					continue;
+				}
+				if ( true === WP_Application_Passwords::delete_application_password( $uid, $uuid ) ) {
+					++$revoked;
+				}
+			}
+		}
+		return array( 'sessions' => $sessions, 'users' => $users, 'appPasswords' => $revoked );
+	}
+
+	/** Every application password on the site (newest first, at most 30): whose, name, created, last used — never the hash. */
+	public function signout_app_passwords(): array {
+		if ( ! class_exists( 'WP_Application_Passwords' ) ) {
+			return array();
+		}
+		$out   = array();
+		$users = get_users( array( 'meta_key' => '_application_passwords', 'meta_compare' => 'EXISTS', 'fields' => array( 'ID', 'user_login' ), 'number' => 500 ) ); // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- shown only on the sign-out suggestion
+		foreach ( $users as $u ) {
+			foreach ( (array) WP_Application_Passwords::get_user_application_passwords( (int) $u->ID ) as $pw ) {
+				if ( empty( $pw['uuid'] ) ) {
+					continue;
+				}
+				$out[] = array(
+					'user'      => (int) $u->ID,
+					'login'     => (string) $u->user_login,
+					'uuid'      => (string) $pw['uuid'],
+					'name'      => isset( $pw['name'] ) ? (string) $pw['name'] : '',
+					'created'   => (int) ( $pw['created'] ?? 0 ),
+					'last_used' => (int) ( $pw['last_used'] ?? 0 ),
+				);
+			}
+		}
+		usort(
+			$out,
+			static function ( $a, $b ) {
+				return $b['created'] <=> $a['created'];
+			}
+		);
+		return array_slice( $out, 0, 30 );
+	}
+
+	/** The sign-out suggestion's choices: the application passwords (recent ones ticked) and "customers too". */
+	private function signout_choices(): string {
+		$pws  = $this->signout_app_passwords();
+		$html = '<span class="rv-small"><label><input type="checkbox" name="everyone" value="1"> ' . esc_html__( 'Also sign out customers and subscribers (by default only accounts that can edit the site are signed out)', 'relvato' ) . '</label></span>';
+		if ( ! $pws ) {
+			return $html . '<span class="rv-small rv-muted">' . esc_html__( 'No application passwords on this site.', 'relvato' ) . '</span>';
+		}
+		$recent = time() - 14 * DAY_IN_SECONDS;
+		$items  = '';
+		foreach ( $pws as $pw ) {
+			$when   = $pw['created'] ? wp_date( get_option( 'date_format' ), $pw['created'] ) : __( 'unknown', 'relvato' );
+			$used   = $pw['last_used'] ? wp_date( get_option( 'date_format' ), $pw['last_used'] ) : __( 'never', 'relvato' );
+			/* translators: 1: user login, 2: application password name, 3: date created, 4: date last used or "never". */
+			$label  = sprintf( __( '%1$s &middot; %2$s &middot; created %3$s &middot; last used %4$s', 'relvato' ), esc_html( $pw['login'] ), esc_html( $pw['name'] ), esc_html( $when ), esc_html( $used ) );
+			$items .= '<li><label><input type="checkbox" name="revoke[]" value="' . esc_attr( $pw['user'] . ':' . $pw['uuid'] ) . '"' . ( $pw['created'] >= $recent ? ' checked' : '' ) . '> ' . $label . '</label></li>';
+		}
+		return $html . '<span class="rv-small">' . esc_html__( 'Revoke these application passwords too (ones created in the last 14 days are ticked):', 'relvato' ) . '</span><ul class="rv-sg-items">' . $items . '</ul>';
+	}
+
+	/** The open "Sign everyone out" suggestion's id in a checks payload, or ''. */
+	private static function open_signout_id( $checks ): string {
+		foreach ( (array) ( is_array( $checks ) ? ( $checks['suggestions'] ?? array() ) : array() ) as $s ) {
+			if ( is_array( $s ) && 'signout' === ( $s['kind'] ?? '' ) ) {
+				return (string) ( $s['id'] ?? '' );
+			}
+		}
+		return '';
+	}
+
 	/** A user's application passwords: name, id and dates only — never the hash or the last IP. */
 	public function app_passwords_of( $user_id ) {
 		if ( ! class_exists( 'WP_Application_Passwords' ) ) {
@@ -3269,7 +3427,9 @@ final class Relvato_Plugin {
 					}
 					// index.php is the exception: security plugins and WordPress itself drop a blank one in
 					// uploads precisely to stop directory listing, so counting it would flag good practice.
-					if ( $file->isFile() && 'php' === strtolower( $file->getExtension() ) && 'index.php' !== strtolower( $file->getFilename() ) ) {
+					// 1.78.0: every extension PHP runs (.phtml, .phar, .php7…), and an index.php only when it holds code —
+					// a webshell named index.php was skipped by name.
+					if ( $file->isFile() && $this->is_runnable_file( $file->getPathname(), $file->getFilename() ) ) {
 						$uploads_php++;
 						if ( $uploads_php >= 20 ) {
 							break;
@@ -3348,6 +3508,52 @@ final class Relvato_Plugin {
 		return array( 'checked' => $checked, 'present' => $present );
 	}
 
+	/**
+	 * 1.78.0: every .htaccess and .user.ini under wp-content — not only the root's. Malware writes them into nested
+	 * folders (a hacked site in the wild had hundreds under wp-content/well-known/acme-challenge/), to run its PHP, lock
+	 * everything else out, or redirect search visitors. Reported: how many, the ones matching a malware pattern (path
+	 * and pattern names — never the contents), and the largest group of identical files (malware copies one file into
+	 * every folder; a plugin's own "deny all" file is in a few). Bounded: 60,000 entries walked, 300 files read.
+	 */
+	public function htaccess_report( $content_dir ) {
+		$content_dir = rtrim( str_replace( '\\', '/', (string) $content_dir ), '/' );
+		$count       = 0;
+		$seen        = 0;
+		$partial     = false;
+		$suspicious  = array();
+		$groups      = array();
+		if ( is_dir( $content_dir ) ) {
+			try {
+				$it = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $content_dir, FilesystemIterator::SKIP_DOTS ), RecursiveIteratorIterator::LEAVES_ONLY, RecursiveIteratorIterator::CATCH_GET_CHILD );
+				foreach ( $it as $file ) {
+					if ( ++$seen > 60000 ) { $partial = true; break; }
+					$name = strtolower( $file->getFilename() );
+					if ( '.htaccess' !== $name && '.user.ini' !== $name ) { continue; }
+					$count++;
+					if ( $count > 300 || ! $file->isReadable() ) { continue; }
+					$abs   = str_replace( '\\', '/', $file->getPathname() );
+					$rel   = substr( $abs, strlen( $content_dir ) + 1 );
+					$body  = (string) file_get_contents( $abs, false, null, 0, 262144 );
+					$found = $this->suspicious_patterns( 'server', $body );
+					if ( $found && count( $suspicious ) < 20 ) {
+						$suspicious[] = array( 'path' => $rel, 'patterns' => $found );
+					}
+					$h = md5( $body );
+					if ( ! isset( $groups[ $h ] ) ) { $groups[ $h ] = array( 'count' => 0, 'examples' => array() ); }
+					$groups[ $h ]['count']++;
+					if ( count( $groups[ $h ]['examples'] ) < 3 ) { $groups[ $h ]['examples'][] = $rel; }
+				}
+			} catch ( \Exception $e ) {
+				$partial = true;
+			}
+		}
+		$largest = array( 'count' => 0, 'examples' => array() );
+		foreach ( $groups as $g ) {
+			if ( $g['count'] > $largest['count'] ) { $largest = $g; }
+		}
+		return array( 'count' => $count, 'partial' => $partial, 'suspicious' => $suspicious, 'largest_group' => $largest );
+	}
+
 	/** Forward slashes, no trailing slash — so string comparisons of paths behave on Windows hosts too. */
 	private function normalize_path( $path ) {
 		if ( ! is_string( $path ) || '' === $path ) {
@@ -3401,7 +3607,8 @@ final class Relvato_Plugin {
 		$theme_dirs = array_unique( array_filter( array( $theme->get_stylesheet_directory(), $theme->get_template_directory() ) ) );
 		foreach ( $theme_dirs as $dir ) { $collect( $dir, array( 'php', 'js' ) ); }
 		$collect( $content_dir . '/mu-plugins', array( 'php' ) );
-		$collect( $content_dir . '/uploads', array( 'php' ) );
+		// 1.78.0: every extension PHP runs, not only .php — a dropped shell.phtml was invisible here.
+		$collect( $content_dir . '/uploads', array( 'php', 'php3', 'php4', 'php5', 'php7', 'php8', 'phtml', 'phar', 'pht' ) );
 		foreach ( (array) glob( $content_dir . '/*.php' ) as $abs ) {
 			if ( count( $files ) >= $MAX_FILES ) { break; }
 			$abs = str_replace( '\\', '/', $abs );
@@ -3475,6 +3682,8 @@ final class Relvato_Plugin {
 		}
 
 		return new WP_REST_Response( array(
+			// 1.78.0: the server config files anywhere under wp-content — see htaccess_report().
+			'htaccess'   => $this->htaccess_report( $content_dir ),
 			'theme'      => (string) $theme->get_stylesheet(),
 			'files'      => (object) $files,
 			'suspicious' => (object) $suspicious,
@@ -3489,6 +3698,20 @@ final class Relvato_Plugin {
 	 * exit / die. Anything else — a function call, an echo, <?=, HTML — is code or content, and not inert.
 	 * Without the tokenizer extension nothing is inert (the file stays flagged: the safe side).
 	 */
+	/**
+	 * 1.78.0: would PHP run this file — any extension it executes (.php, .php3-8, .phtml, .phar, .pht) — and isn't it
+	 * an empty "Silence is golden" index.php placeholder (decided by its contents, never its name alone)?
+	 */
+	public function is_runnable_file( $path, $name ) {
+		if ( ! preg_match( '/\.(php\d?|phtml|phar|pht)$/i', (string) $name ) ) {
+			return false;
+		}
+		if ( 'index.php' !== strtolower( (string) $name ) || (int) @filesize( $path ) > 4096 ) {
+			return true;
+		}
+		return ! $this->is_inert_php( (string) @file_get_contents( $path ) );
+	}
+
 	private function is_inert_php( string $code ): bool {
 		if ( ! function_exists( 'token_get_all' ) ) {
 			return false;
@@ -3556,6 +3779,13 @@ final class Relvato_Plugin {
 			}
 			if ( preg_match( '/^\s*RewriteRule\s[^\r\n]*uploads\/[^\s]*\.php/im', $content ) ) {
 				$found[] = 'requests rewritten to a PHP file in uploads';
+			}
+			// 1.78.0: every PHP file blocked except a few named ones — the "lock" malware writes into every folder, so other
+			// code (a clean-up script, a rival's shell) can't run while its own files still do. A hardening rule only denies.
+			$deny_php  = preg_match( '/<FilesMatch\s+["\']?[^>]*php[^>]*>\s*(?:Order\s+[^\r\n]*\s+)?(?:Deny\s+from\s+all|Require\s+all\s+denied)/i', $content );
+			$allow_php = preg_match( '/<FilesMatch\s+["\']?\^\(?[^>]*\.php[^>]*>\s*(?:Order\s+[^\r\n]*\s+)?(?:Allow\s+from\s+all|Require\s+all\s+granted)/i', $content );
+			if ( $deny_php && $allow_php ) {
+				$found[] = 'every PHP file blocked except a few named ones (a malware lock)';
 			}
 			if ( preg_match( '/^\s*RewriteCond\s+%\{HTTP_(REFERER|USER_AGENT)\}[^\r\n]*(google|bing|yahoo|yandex|baidu|facebook)/im', $content )
 				&& preg_match( '/^\s*RewriteRule\s[^\r\n]*https?:\/\//im', $content ) ) {
@@ -3954,6 +4184,9 @@ final class Relvato_Plugin {
 		// 1.14.0: files in wp-admin and wp-includes that WordPress doesn't ship. Nothing but core belongs
 		// there, so a PHP file the checksum list doesn't know is a planted backdoor (or a leftover to delete).
 		$core_extra = is_array( $checksums ) ? $this->core_extra_files( $checksums ) : array();
+		// 1.78.0: PHP in the WordPress root that WordPress doesn't ship (backdoors like accesson.php or auth.php sit there,
+		// next to wp-login.php). Null when the checksum list couldn't be read: no telling what's core then.
+		$root_extra = is_array( $checksums ) ? $this->root_extra_files( $checksums ) : null;
 
 		// 1.15.0: how each plugin got there — see plugin_arrival_report().
 		if ( ! function_exists( 'get_plugins' ) ) {
@@ -3964,6 +4197,8 @@ final class Relvato_Plugin {
 		$shown    = (array) apply_filters( 'all_plugins', $all );
 		$entries  = is_dir( WP_PLUGIN_DIR ) ? array_values( array_diff( (array) scandir( WP_PLUGIN_DIR ), array( '.', '..' ) ) ) : array();
 		$report   = $this->plugin_arrival_report( $all, $shown, $arrivals['known'], $entries );
+		// 1.78.0: folders (and loose files) in wp-content/plugins with PHP in them that WordPress can't list as a plugin.
+		$headerless = $this->headerless_plugin_dirs( $all, WP_PLUGIN_DIR );
 
 		if ( ! function_exists( 'get_plugins' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/plugin.php';
@@ -4005,13 +4240,17 @@ final class Relvato_Plugin {
 			'core_modified'    => $core_modified,
 			'core_missing'     => $core_missing,
 			'core_extra'       => $core_extra,
+			'root_extra'       => $root_extra,
 			// 1.16.0: code that runs from where no plugin, theme or WordPress put it — see hidden_code_report().
 			'hidden_code'      => $this->hidden_code_report(),
+			// 1.78.0: scheduled tasks no code answers, and tasks carrying code in their arguments — see cron_report().
+			'cron'             => $this->cron_report( function_exists( '_get_cron_array' ) ? (array) _get_cron_array() : array(), isset( $GLOBALS['wp_filter'] ) ? $GLOBALS['wp_filter'] : array() ),
 			// 1.26.0: options whose stored text registers a service worker (a header/footer injection, widget HTML).
 			'service_worker_options' => $this->service_worker_options( $this->service_worker_option_rows() ),
 			'plugins_watched_since' => $arrivals['since'],
 			'plugins_unexplained'   => $report['unexplained'],
 			'plugins_hidden'        => $report['hidden'],
+			'plugins_headerless'    => $headerless,
 			'security_disabled'     => $report['security_disabled'],
 			'plugins_checked'  => $plugins_checked,
 			'plugins_modified' => $plugins_modified,
@@ -4086,6 +4325,37 @@ final class Relvato_Plugin {
 		return 'other:' . ( 0 === strpos( $f, $abs ) ? substr( $f, strlen( $abs ) ) : basename( $f ) );
 	}
 
+	/** A root file that isn't WordPress's own: not in the core checksum list (cached per request), not wp-config.php,
+	 *  not a known firewall/host file. Unknown when the checksums can't be read — then it isn't flagged. */
+	private $root_core_names = null;
+	private function is_root_extra( $name ) {
+		if ( null === $this->root_core_names ) {
+			global $wp_version, $wp_local_package;
+			if ( ! function_exists( 'get_core_checksums' ) ) {
+				require_once ABSPATH . 'wp-admin/includes/update.php';
+			}
+			$sums                  = function_exists( 'get_core_checksums' ) ? get_core_checksums( $wp_version, isset( $wp_local_package ) ? $wp_local_package : 'en_US' ) : false;
+			$this->root_core_names = is_array( $sums ) ? $sums : false;
+		}
+		if ( false === $this->root_core_names ) { return false; }
+		return ! isset( $this->root_core_names[ $name ] ) && 'wp-config.php' !== $name && ! in_array( strtolower( $name ), self::ROOT_KNOWN_FILES, true );
+	}
+
+	/** Is this folder (or loose file) in wp-content/plugins a plugin WordPress lists? True when that can't be told. */
+	private $listed_plugin_folders = null;
+	private function is_listed_plugin_folder( $folder ) {
+		if ( null === $this->listed_plugin_folders ) {
+			$this->listed_plugin_folders = false;
+			if ( function_exists( 'get_plugins' ) ) {
+				$this->listed_plugin_folders = array();
+				foreach ( array_keys( (array) get_plugins() ) as $file ) {
+					$this->listed_plugin_folders[ false === strpos( $file, '/' ) ? $file : strtok( $file, '/' ) ] = true;
+				}
+			}
+		}
+		return false === $this->listed_plugin_folders || isset( $this->listed_plugin_folders[ $folder ] );
+	}
+
 	/** Is code from this origin somewhere a legitimate install doesn't run code from? Returns why, or ''. */
 	public function suspicious_origin( $origin ) {
 		if ( $origin['runtime'] ) {
@@ -4095,6 +4365,17 @@ final class Relvato_Plugin {
 			return ''; // PHP's own functions
 		}
 		$place = $this->code_place( $origin['file'] );
+		// 1.78.0: code defined in a file loose in the WordPress root that isn't one of WordPress's own (a backdoor next to
+		// wp-login.php hooking into every request). Files outside the WordPress folder (a Composer vendor/ in a
+		// Bedrock-style install) are left alone: "other:" with a slash or outside ABSPATH isn't the root.
+		if ( 0 === strpos( $place, 'other:' ) && false === strpos( substr( $place, 6 ), '/' ) && $this->is_root_extra( substr( $place, 6 ) ) ) {
+			return 'code in a file in the WordPress root (' . substr( $place, 6 ) . ')';
+		}
+		// 1.78.0: code from a folder in wp-content/plugins that WordPress doesn't list as a plugin (no header) — it runs, yet
+		// nobody sees it in the Plugins screen.
+		if ( 0 === strpos( $place, 'plugin:' ) && ! $this->is_listed_plugin_folder( substr( $place, 7 ) ) ) {
+			return 'code in a plugin folder WordPress doesn\'t list (' . substr( $place, 7 ) . ')';
+		}
 		if ( $origin['eval'] ) {
 			// A plugin evaluating code (Code Snippets, WPCode) is doing its job; anything else evaluating code is not.
 			return 0 === strpos( $place, 'plugin:' ) ? '' : 'code evaluated by ' . $place;
@@ -4106,6 +4387,50 @@ final class Relvato_Plugin {
 			return 'code in ' . $place;
 		}
 		return '';
+	}
+
+	/**
+	 * 1.78.0: scheduled tasks (WP-Cron) to look at — outside quarantine too.
+	 *  - orphans: tasks no code registers a handler for on an ordinary load. Leftovers of removed plugins look like this
+	 *    (Relvato's monitor only reports one that's NEW since its last run), and so does malware that hooks its handler
+	 *    in only when the cron request runs, to stay out of sight.
+	 *  - payload: tasks whose stored arguments hold PHP, an eval/decode call or a big encoded blob — the copy malware
+	 *    reinstalls itself from after a clean-up. Hook names and the reason only, never the arguments.
+	 * Pure on its inputs (_get_cron_array(), $wp_filter). Bounded: 50 orphans, 20 payloads.
+	 */
+	public function cron_report( $cron, $filters ) {
+		$orphans = array();
+		$payload = array();
+		$total   = 0;
+		foreach ( (array) $cron as $events ) {
+			if ( ! is_array( $events ) ) { continue; }
+			foreach ( $events as $hook => $instances ) {
+				$hook = (string) $hook;
+				$total++;
+				$cbs = isset( $filters[ $hook ] ) ? $filters[ $hook ] : null;
+				$has = is_object( $cbs ) && isset( $cbs->callbacks ) ? ! empty( $cbs->callbacks ) : ! empty( $cbs );
+				if ( ! $has && count( $orphans ) < 50 && ! in_array( $hook, $orphans, true ) ) {
+					$orphans[] = $hook;
+				}
+				foreach ( (array) $instances as $inst ) {
+					if ( count( $payload ) >= 20 ) { break; }
+					$args = isset( $inst['args'] ) ? serialize( $inst['args'] ) : '';
+					$why  = '';
+					if ( false !== stripos( $args, '<?php' ) ) {
+						$why = 'PHP code';
+					} elseif ( preg_match( '/\b(?:' . 'ev' . 'al|assert|base64_decode|gzinflate|gzuncompress|str_rot13)\s*\(/i', $args ) ) {
+						$why = 'a call that decodes or runs code';
+					} elseif ( preg_match( '/[A-Za-z0-9+\/]{4000,}={0,2}/', $args ) ) {
+						$why = 'a large encoded blob';
+					}
+					if ( '' !== $why ) {
+						$payload[] = array( 'hook' => $hook, 'why' => $why );
+						break;
+					}
+				}
+			}
+		}
+		return array( 'total' => $total, 'orphans' => $orphans, 'payload' => $payload );
 	}
 
 	/**
@@ -4282,6 +4607,36 @@ final class Relvato_Plugin {
 				$out[] = array( 'name' => $name, 'bytes' => strlen( $value ), 'why' => $why );
 				if ( count( $out ) >= 30 ) { break; }
 			}
+		}
+		return $out;
+	}
+
+	/** Root files security plugins and hosts put there on purpose: Wordfence's, MalCare's and All In One Security's
+	 *  firewall bootstraps (loaded before WordPress by auto_prepend_file), GoDaddy Managed WordPress's config. */
+	const ROOT_KNOWN_FILES = array( 'wordfence-waf.php', 'malcare-waf.php', 'aios-bootstrap.php', 'gd-config.php' );
+
+	/**
+	 * 1.78.0: runnable files in the WordPress root (not its subfolders) that aren't in the core checksum list —
+	 * wp-config.php and the known firewall/host files aside. Name, size, modified time and the malware patterns found
+	 * in it (by name only — the code never leaves the site). Bounded: 50 files, the first 512 KB of each read.
+	 */
+	public function root_extra_files( $checksums ) {
+		$root  = rtrim( str_replace( '\\', '/', ABSPATH ), '/' );
+		$out   = array();
+		$names = @scandir( $root );
+		foreach ( is_array( $names ) ? $names : array() as $name ) {
+			if ( count( $out ) >= 50 ) { break; }
+			$path = $root . '/' . $name;
+			if ( '.' === $name[0] && '.php' !== substr( strtolower( $name ), -4 ) ) { continue; }
+			if ( ! is_file( $path ) || ! preg_match( '/\.(php\d?|phtml|phar|pht|inc)$/i', $name ) ) { continue; }
+			if ( isset( $checksums[ $name ] ) || 'wp-config.php' === $name || in_array( strtolower( $name ), self::ROOT_KNOWN_FILES, true ) ) { continue; }
+			$head = (string) @file_get_contents( $path, false, null, 0, 524288 );
+			$out[] = array(
+				'file'     => $name,
+				'size'     => (int) @filesize( $path ),
+				'modified' => gmdate( 'c', (int) @filemtime( $path ) ),
+				'patterns' => $this->suspicious_patterns( 'php', $head ),
+			);
 		}
 		return $out;
 	}
@@ -6187,6 +6542,9 @@ final class Relvato_Plugin {
 	 * plugin (an update, a rollback): update_plugins. Switching a plugin off or on: activate_plugins.
 	 */
 	public static function suggestion_capability( string $kind, string $type ): string {
+		if ( 'signout' === $kind || 'sign_out_everyone' === $type ) {
+			return 'edit_users';
+		}
 		if ( 'update' === $kind || 'rollback_plugin' === $type ) {
 			return 'update_plugins';
 		}
@@ -6264,7 +6622,13 @@ final class Relvato_Plugin {
 		if ( ! current_user_can( self::suggestion_capability( $kind, $type ) ) ) {
 			wp_die( esc_html__( 'You are not allowed to make that change.', 'relvato' ), 403 );
 		}
-		$this->flash_result( $this->apply_suggestion( $s ) );
+		// 1.78.0 "Sign everyone out": which application passwords to revoke, and whether customers sign out too. Checked
+		// again against the site's own passwords in sign_out_everyone; never trusted further.
+		$choices = array(
+			'revoke'   => isset( $_POST['revoke'] ) && is_array( $_POST['revoke'] ) ? array_map( 'sanitize_text_field', wp_unslash( $_POST['revoke'] ) ) : array(),
+			'everyone' => ! empty( $_POST['everyone'] ),
+		);
+		$this->flash_result( $this->apply_suggestion( $s, $choices ) );
 		wp_safe_redirect( $back );
 		exit;
 	}
@@ -6274,12 +6638,23 @@ final class Relvato_Plugin {
 	 * plugin update / deactivation is first started in Relvato (every gate it has: plan, one change at a time, holds),
 	 * then made here, then reported so Relvato verifies it; an undo closes the change it belongs to.
 	 */
-	private function apply_suggestion( array $s ): array {
+	private function apply_suggestion( array $s, array $choices = array() ): array {
 		$id   = (string) $s['id'];
 		$kind = (string) ( $s['kind'] ?? '' );
 		$fail = static function ( array $res ): string {
 			return (string) ( $res['error'] ?? __( 'WordPress refused the change.', 'relvato' ) );
 		};
+		if ( 'signout' === $kind ) {
+			$res = $this->sign_out_everyone( (array) ( $choices['revoke'] ?? array() ), ! empty( $choices['everyone'] ) );
+			$ok  = empty( $res['error'] );
+			$rep = $this->report_applied( 'fix_applied', array( 'suggestion' => $id, 'ok' => $ok, 'error' => $ok ? '' : $fail( $res ), 'signout' => $ok ? $res : null ) );
+			if ( ! $ok ) {
+				return array( false, $fail( $res ) );
+			}
+			/* translators: 1: number of sessions ended, 2: number of application passwords revoked. */
+			$done = sprintf( __( 'Signed out: %1$d sessions ended, %2$d application passwords revoked. Signing out doesn\'t change passwords: reset any that may be known to the attacker.', 'relvato' ), (int) $res['sessions'], (int) $res['appPasswords'] );
+			return array( true, is_array( $rep ) && ! empty( $rep['message'] ) ? (string) $rep['message'] : $done );
+		}
 		if ( 'fix' === $kind || 'harden' === $kind ) {
 			list( $code, $res ) = $this->apply_local_fix( $s['action'] ?? null );
 			$ok  = 200 === $code && empty( $res['error'] );
@@ -6396,16 +6771,18 @@ final class Relvato_Plugin {
 			$kind  = (string) ( $s['kind'] ?? '' );
 			$type  = is_array( $s['action'] ?? null ) ? (string) ( $s['action']['type'] ?? '' ) : '';
 			$can   = current_user_can( self::suggestion_capability( $kind, $type ) );
-			$label = 'undo' === $kind ? __( 'Undo', 'relvato' ) : ( 'update' === $kind ? __( 'Update and verify', 'relvato' ) : ( 'deactivate' === $kind ? __( 'Deactivate and verify', 'relvato' ) : __( 'Apply', 'relvato' ) ) );
+			$label = 'signout' === $kind ? __( 'Sign everyone out', 'relvato' ) : ( 'undo' === $kind ? __( 'Undo', 'relvato' ) : ( 'update' === $kind ? __( 'Update and verify', 'relvato' ) : ( 'deactivate' === $kind ? __( 'Deactivate and verify', 'relvato' ) : __( 'Apply', 'relvato' ) ) ) );
 			$items = '';
 			foreach ( (array) ( $s['items'] ?? array() ) as $it ) {
 				$items .= is_array( $it ) ? '<li><b>' . esc_html( (string) ( $it['label'] ?? '' ) ) . '</b> &mdash; ' . esc_html( (string) ( $it['detail'] ?? '' ) ) . '</li>' : '';
 			}
-			$button = $can
-				? '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '"><input type="hidden" name="action" value="relvato_apply"><input type="hidden" name="suggestion" value="' . esc_attr( $id ) . '">'
+			$signout = 'signout' === $kind;
+			$button  = $can
+				? '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '"' . ( $signout ? ' class="rv-sg-signout"' : '' ) . '><input type="hidden" name="action" value="relvato_apply"><input type="hidden" name="suggestion" value="' . esc_attr( $id ) . '">'
 					. wp_nonce_field( 'relvato_apply_' . $id, '_wpnonce', true, false )
+					. ( $signout ? $this->signout_choices() : '' )
 					. '<button type="submit" class="rv-btn rv-btn-sm rv-btn-primary" data-pending="' . esc_attr__( 'Applying&hellip;', 'relvato' ) . '">' . esc_html( $label ) . '</button></form>'
-				: '<span class="rv-small">' . esc_html__( 'An administrator who can manage plugins can apply this.', 'relvato' ) . '</span>';
+				: '<span class="rv-small">' . ( $signout ? esc_html__( 'An administrator who can edit users can apply this.', 'relvato' ) : esc_html__( 'An administrator who can manage plugins can apply this.', 'relvato' ) ) . '</span>';
 			$out .= '<div class="rv-sg rv-sg-' . esc_attr( $kind ) . ( $id === $focus ? ' rv-sg-focus' : '' ) . '" id="' . esc_attr( 'rv-sg-' . substr( md5( $id ), 0, 10 ) ) . '">'
 				. '<div class="rv-sg-tx"><b>' . esc_html( (string) ( $s['title'] ?? '' ) ) . '</b>'
 				. ( ! empty( $s['monitor'] ) ? ' <span class="rv-small">&middot; ' . esc_html( (string) $s['monitor'] ) . '</span>' : '' )
@@ -7115,7 +7492,7 @@ final class Relvato_Plugin {
 	 * seen. It's started, extended and stopped in the Relvato app — like turning off a Security check, it's not
 	 * something a WordPress admin (or whoever took over the site) can switch off from here.
 	 */
-	private function quarantine_card( $q ): string {
+	private function quarantine_card( $q, string $signout = '' ): string {
 		if ( ! is_array( $q ) || empty( $q['href'] ) ) {
 			return '';
 		}
@@ -7148,7 +7525,9 @@ final class Relvato_Plugin {
 		return '<div class="rv-qcard rv-t-' . esc_attr( $tone ) . '">'
 			. '<span class="rv-cs-ic" aria-hidden="true">' . self::cs_icon( $tone ) . '</span>'
 			. '<div class="rv-qtx"><b>' . esc_html__( 'Quarantine mode', 'relvato' ) . '</b><span class="rv-small">' . $line . '</span>'
-			. '<span class="rv-small rv-qnote">' . esc_html__( 'Started, extended and stopped in the Relvato app &mdash; not from WordPress.', 'relvato' ) . '</span>' . $pause . '</div>'
+			. '<span class="rv-small rv-qnote">' . esc_html__( 'Started, extended and stopped in the Relvato app &mdash; not from WordPress.', 'relvato' ) . '</span>' . $pause
+			. ( $active && '' !== $signout ? '<span class="rv-small"><b>' . esc_html__( 'First step after a clean-up:', 'relvato' ) . '</b> <a href="' . esc_url( admin_url( 'admin.php?page=relvato&rv_fix=' . rawurlencode( $signout ) ) . '#rv-suggests' ) . '">' . esc_html__( 'Sign everyone out', 'relvato' ) . '</a></span>' : '' )
+			. '</div>'
 			. '<a class="rv-btn rv-btn-sm" href="' . $href . '" target="_blank" rel="noopener">' . esc_html( $cta ) . '&nbsp;&#8599;</a>'
 			. '</div>';
 	}
@@ -7390,7 +7769,7 @@ final class Relvato_Plugin {
 					</ul>
 				<?php endif; ?>
 
-				<?php if ( 'security' === $id && is_array( $checks ) ) { echo wp_kses( $this->quarantine_card( $checks['quarantine'] ?? null ), self::allowed_html() ); } ?>
+				<?php if ( 'security' === $id && is_array( $checks ) ) { echo wp_kses( $this->quarantine_card( $checks['quarantine'] ?? null, self::open_signout_id( $checks ) ), self::allowed_html() ); } ?>
 				<?php if ( $has_rows ) : ?><div class="rv-csg"><?php endif; ?>
 				<?php if ( $wins ) : ?>
 					<?php

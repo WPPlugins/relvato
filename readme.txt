@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 8.0
 WC tested up to: 11.2
-Stable tag: 1.77.2
+Stable tag: 1.78.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -103,7 +103,7 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 * Every six hours the plugin sends its version, which well-known plugins are active, by name (for example Yoast SEO, Wordfence, WP Rocket, WooCommerce, a form or caching plugin), the active theme, the search visibility setting, whether its REST routes can be reached (and if not, which plugin blocks them) and which of the features above are on.
 * When you open the Relvato pages in WordPress, the plugin fetches your monitors' status and Relvato's suggestions, and sends the actions you start there (such as running a monitor).
 * When an administrator applies a suggestion there, the plugin first asks app.relvato.com to start a plugin update or deactivation (so Relvato can verify it), then reports what was applied: which suggestion, whether it worked (and WordPress's error if not), the hardening settings now on, and the WordPress user who applied it. A quarantine's auto-update pause, a released update hold and an undo are reported the same way.
-* Relvato's monitors call the plugin's own REST routes, signed with your site's secret, to read results such as WooCommerce health, file checksums and installed plugin versions. None of them can change plugins, themes, settings or code; the only things they create or change are Relvato's own test data (the test customer below, test orders, form-test entries and test emails). The security review of accounts reads the administrator and other privileged accounts (login name, display name, roles, when the account was created, the domain of its email address and the names of its application passwords), and the ways in that skip the login form: WooCommerce REST API keys (their description, owner, access and the last characters WooCommerce shows) and OAuth clients. Administrator passwords and API keys are never sent.
+* Relvato's monitors call the plugin's own REST routes, signed with your site's secret, to read results such as WooCommerce health, file checksums and installed plugin versions. The file and theme integrity monitors also read which files look out of place: the names, sizes and dates of PHP files in the WordPress root that WordPress doesn't ship, the names of folders in the plugins folder that hold PHP but no plugin, the locations of .htaccess and .user.ini files under wp-content, the names of scheduled tasks, and the names of any malware patterns found — never a file's or a task's contents. None of them can change plugins, themes, settings or code; the only things they create or change are Relvato's own test data (the test customer below, test orders, form-test entries and test emails). The security review of accounts reads the administrator and other privileged accounts (login name, display name, roles, when the account was created, the domain of its email address and the names of its application passwords), and the ways in that skip the login form: WooCommerce REST API keys (their description, owner, access and the last characters WooCommerce shows) and OAuth clients. Administrator passwords and API keys are never sent.
 * While **Test login** is on (off until you turn it on), the plugin keeps one dedicated test customer account (it creates it as a customer, or a subscriber without WooCommerce; never an administrator, and it refuses any account that can do more than shop). For logged-in monitors, a request signed by Relvato signs Relvato's browser in as that account (a session cookie, nothing stored). To test the real login form, Relvato can ask for that account's login: the plugin sets a new random password on it and returns the username and that password over the signed connection. Relvato can also have WordPress send that account's lost-password email (to the Relvato test inbox), to check the reset email goes out. No other account's password is set or sent.
 * While **AI assistant abilities** are on, an AI assistant working in your WordPress admin (as an administrator) can ask the plugin for the site's status, its monitors or the fix brief for a run, or start monitors; each request goes to app.relvato.com, and nothing is sent until an assistant asks.
 * While connected, your homepage carries `<meta name="relvato-site">` with your Relvato site's ID, so Relvato can confirm the connection from outside. It isn't a link and shows nothing to visitors.
@@ -116,6 +116,15 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 
 
 == Changelog ==
+
+= 1.78.0 (2026-10-23) =
+* Added: "Sign everyone out" under Relvato suggests in WordPress → Relvato, offered during quarantine or after a compromise finding. It ends every signed-in session except yours (staff by default, customers too when you tick it) and revokes the application passwords you tick. It can't be undone.
+* Added: file integrity reports PHP files in the WordPress root that WordPress doesn't ship, with their size, date and the names of any malware patterns found. Code that runs from such a file is reported as hidden code.
+* Added: file integrity reports folders and files in wp-content/plugins that hold PHP but aren't a plugin WordPress lists, so they never show in the Plugins screen. Code that runs from one is reported as hidden code.
+* Added: the theme integrity monitor looks at .htaccess and .user.ini files anywhere in wp-content, not only at the root, for malware rules, including the "lock" that blocks every PHP file except a few, and reports files copied into many folders.
+* Added: file integrity reports scheduled tasks no code answers, and tasks that carry code in their arguments.
+* Changed: PHP in uploads is found under every extension PHP runs (.phtml, .phar, .php7 and the rest), and an index.php counts unless it's an empty placeholder.
+* Privacy: these monitors report names, sizes, dates, locations and the names of patterns and tasks, never the contents of a file or a task.
 
 = 1.77.2 (2026-10-15) =
 * Changed: Relvato is now on WordPress.org, and the plugin updates from there like any other. Sites that installed it from relvato.com move over with this version; nothing to do.
@@ -143,21 +152,6 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 * New: suggested privacy-policy text for the real-user speed script and the activity log (Settings → Privacy → Policy Guide).
 * Fixed: with two copies of Relvato in two plugin folders, activating the second no longer stops with a fatal error.
 * Readme: the FAQ and External services now say exactly what Test login sends, and when plugin backups are made.
-
-= 1.75.1 (2026-10-09) =
-* Fixed: a monitor still collecting data (Real-user Web Vitals before enough page views) no longer counts as "couldn't run" on the Overview's "Monitors passing" row. It's ready — Ready to run says so — and the row now shows it as "1 collecting data", with a note that it's counted once there's enough.
-
-= 1.75.0 (2026-10-08) =
-* New: the Overview's "Monitors passing" row now says how many monitors passed and how many it leaves out — e.g. "26 of 27 passing · 3 couldn’t run". Monitors that couldn’t run or haven’t run yet aren't in the percentage, so a 100% that covers only part of your monitors now says so. "Ready to run" shows why each one is left out.
-
-= 1.74.2 (2026-10-08) =
-* Changed: the Overview's "Site health" card is now "Monitors passing" — it was always the share of your monitors whose latest run passed, not a score for the whole site. "Health over time" is now "Passing over time". Nothing about how it's counted changed.
-
-= 1.74.1 (2026-10-08) =
-* Fixed: switches ticked on setup's last step — Test login, form tests, the activity log — weren't saved (only Real-user Web Vitals was), so Customer login and Logged-in checkout still reported Test login as off. They're saved now. If you set up with 1.74.0, turn Test login on in Relvato → Settings.
-
-= 1.74.0 (2026-10-08) =
-* New: setup's "When should they run?" step lists the plugin switches your chosen monitors need — Test login, Real-user Web Vitals, form tests, the activity log — with what each does, ticked. They go on with your monitors (untick any first), so Customer login, Logged-in checkout and real-user Web Vitals run from the start instead of waiting for you in Settings.
 
 = Earlier versions =
 * The full history is at https://www.relvato.com/changelog
