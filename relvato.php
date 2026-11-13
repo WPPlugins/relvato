@@ -3,7 +3,7 @@
  * Plugin Name:       Relvato — Continuous Monitoring
  * Plugin URI:        https://www.relvato.com/platforms/wordpress
  * Description:       After every WordPress, plugin, theme or WooCommerce update, Relvato automatically re-tests key pages, checkout, forms, security and speed.
- * Version:           1.78.0
+ * Version:           1.79.0
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * WC requires at least: 8.0
@@ -24,7 +24,7 @@ if ( defined( 'RELVATO_VERSION' ) ) {
 	return; // 1.68.0: another copy of Relvato is already active (two copies in two plugin folders).
 }
 
-define( 'RELVATO_VERSION', '1.78.0' );
+define( 'RELVATO_VERSION', '1.79.0' );
 define( 'RELVATO_DEBOUNCE_SECONDS', 60 ); // Batch update storms into one dispatch.
 // Relvato app origin — used before the plugin is connected (the Connect link).
 // Once connected, the endpoint from the connect token is preferred. Overridable via a define.
@@ -268,12 +268,53 @@ final class Relvato_Plugin {
 			if ( ! get_option( 'relvato_login_tracking_since' ) ) {
 				update_option( 'relvato_login_tracking_since', time(), true );
 			}
+			// 1.79.0: editors' and authors' sign-ins are kept from this release on, so their dormancy counts from here,
+			// not from when the activity log was first switched on.
+			if ( ! get_option( 'relvato_editor_tracking_since' ) ) {
+				update_option( 'relvato_editor_tracking_since', time(), true );
+			}
 			return;
 		}
-		if ( get_option( 'relvato_login_tracking_since' ) ) {
+		if ( get_option( 'relvato_login_tracking_since' ) || get_option( 'relvato_editor_tracking_since' ) ) {
 			delete_option( 'relvato_login_tracking_since' );
+			delete_option( 'relvato_editor_tracking_since' );
 			delete_metadata( 'user', 0, 'relvato_last_login', '', true );
 		}
+	}
+
+	/**
+	 * 1.79.0: the editors and authors nobody has signed in as for DORMANT_DAYS, while the activity log is on. Only
+	 * those are sent, never the whole list: id, login, display name, roles and last sign-in (null = none since
+	 * tracking began). Administrators are left out (the roster lists them), and so is an account created inside the
+	 * window. 'checked' is how many editor and author accounts were looked at.
+	 */
+	private function dormant_editors( array $admin_ids ): array {
+		$since = (int) get_option( 'relvato_editor_tracking_since', 0 );
+		if ( ! $since ) {
+			return array( 'checked' => 0, 'dormant' => array() );
+		}
+		$cutoff  = time() - self::DORMANT_DAYS * DAY_IN_SECONDS;
+		$checked = 0;
+		$dormant = array();
+		foreach ( $this->privileged_accounts_now( self::AUTHOR_LEVEL_CAPS ) as $e ) {
+			if ( in_array( (int) $e['id'], $admin_ids, true ) ) {
+				continue;
+			}
+			$checked++;
+			$t    = (int) get_user_meta( (int) $e['id'], 'relvato_last_login', true );
+			$last = $t > 0 ? $t : null;
+			$reg  = (int) strtotime( (string) $e['registered'] . ' UTC' );
+			if ( max( (int) $last, $since, $reg ) < $cutoff && count( $dormant ) < 50 ) {
+				$dormant[] = array(
+					'id'           => (int) $e['id'],
+					'login'        => (string) $e['login'],
+					'display_name' => (string) $e['display_name'],
+					'roles'        => $e['roles'],
+					'last_login'   => $last,
+				);
+			}
+		}
+		return array( 'checked' => $checked, 'dormant' => $dormant );
 	}
 
 	/** 1.56.0: each administrator with their last sign-in (unix time, null = none seen), while the activity log is on. */
@@ -1756,6 +1797,12 @@ final class Relvato_Plugin {
 	/** 1.26.0: editor-level — can publish or edit everyone's content, or post unfiltered HTML (scripts). */
 	const EDITOR_LEVEL_CAPS = array( 'edit_others_posts', 'edit_others_pages', 'publish_pages', 'unfiltered_html' );
 
+	/** 1.79.0: editor- or author-level — can publish. Whose last sign-in is kept for dormant editors and authors. */
+	const AUTHOR_LEVEL_CAPS = array( 'publish_posts', 'edit_others_posts', 'edit_others_pages', 'publish_pages', 'unfiltered_html' );
+
+	/** 1.79.0: an editor or author unseen this long counts as dormant — the same 90 days as core admin-exposure.ts. */
+	const DORMANT_DAYS = 90;
+
 	/**
 	 * Which accounts hold administrator-level abilities, from their RAW capabilities (as stored in usermeta):
 	 * the administrator role, another role granting an admin-level capability, or such a capability granted to
@@ -1898,12 +1945,27 @@ final class Relvato_Plugin {
 				}
 			}
 		}
+		// 1.79.0: whether each administrator has two-factor set up (twofa_status), and the dormant editors and authors.
+		$admins = array_slice( $admins, 0, 200 );
+		$twofa  = $this->twofa_status( wp_list_pluck( $admins, 'id' ) );
+		foreach ( $admins as $i => $a ) {
+			$admins[ $i ]['twofa'] = isset( $twofa['by_user'][ (int) $a['id'] ] ) ? $twofa['by_user'][ (int) $a['id'] ] : null;
+		}
+		$log_on  = $this->activity_log_enabled();
+		$dormant = $log_on ? $this->dormant_editors( $admin_ids ) : null;
 		return new WP_REST_Response(
 			array(
-				'admins'      => $this->with_signins( array_slice( $admins, 0, 200 ) ),
-				'admin_count' => count( $admins ),
+				'admins'      => $this->with_signins( $admins ),
+				'admin_count' => count( $privileged ) - count( $other ),
+				'twofa_plugins'    => $twofa['readers'],
+				'twofa_unreadable' => $twofa['unreadable'],
+				// 1.79.0, with the activity log on: since when editors' and authors' sign-ins are known, how many were
+				// looked at, and the dormant ones (only those).
+				'editor_tracking_since' => $log_on ? ( (int) get_option( 'relvato_editor_tracking_since', 0 ) ?: null ) : null,
+				'editors_checked'       => $dormant ? $dormant['checked'] : null,
+				'dormant_editors'       => $dormant ? $dormant['dormant'] : null,
 				// 1.56.0, with the activity log on: since when sign-ins are known (null = not tracked).
-				'login_tracking_since' => $this->activity_log_enabled() ? ( (int) get_option( 'relvato_login_tracking_since', 0 ) ?: null ) : null,
+				'login_tracking_since' => $log_on ? ( (int) get_option( 'relvato_login_tracking_since', 0 ) ?: null ) : null,
 				'privileged'  => array_slice( $other, 0, 200 ),
 				'hidden'      => $hidden,
 				'editors'     => $editors,
@@ -2963,11 +3025,16 @@ final class Relvato_Plugin {
 
 	/** An administrator or editor signed in: who, which role, from which network. */
 	public function on_login_activity( $user_login, $user = null ): void {
-		if ( ! $user || ! is_object( $user ) || ! user_can( $user, 'edit_others_posts' ) ) {
-			return; // customers and subscribers sign in all day; they aren't who an intruder becomes
+		if ( ! $user || ! is_object( $user ) ) {
+			return;
 		}
-		if ( user_can( $user, 'manage_options' ) && ! empty( $user->ID ) ) {
-			update_user_meta( (int) $user->ID, 'relvato_last_login', time() ); // 1.56.0: for dormant administrators
+		// When each account that can publish last signed in, for dormant accounts: administrators since 1.56.0,
+		// editors and authors since 1.79.0. Kept on the site; only dormant ones are ever sent (dormant_editors).
+		if ( ! empty( $user->ID ) && user_can( $user, 'publish_posts' ) ) {
+			update_user_meta( (int) $user->ID, 'relvato_last_login', time() );
+		}
+		if ( ! user_can( $user, 'edit_others_posts' ) ) {
+			return; // customers, subscribers and authors sign in all day; only editors and administrators become events
 		}
 		$this->queue_event( array(
 			'reason' => 'login',
@@ -3222,6 +3289,133 @@ final class Relvato_Plugin {
 	}
 
 	/**
+	 * 1.79.0: two-factor plugins whose enrolment Relvato can read, by folder → reader. Each reader says only whether
+	 * an account has a method set up, never a secret or a code. Storage read from each plugin's own source (2026-11):
+	 * Two Factor 0.17.0, Solid Security 10.0.6 (keeps Two Factor's user meta), WP 2FA 4.3.0, Wordfence Login Security
+	 * (Wordfence 9.1.1 / standalone 1.1.18), miniOrange 6.6.0, Google Authenticator 0.56, All-In-One Security 5.5.1
+	 * and Two Factor Authentication (the same Simba code).
+	 */
+	const TWOFA_READERS = array(
+		'two-factor'                          => 'twofa_two_factor',
+		'better-wp-security'                  => 'twofa_two_factor',
+		'ithemes-security-pro'                => 'twofa_two_factor',
+		'wp-2fa'                              => 'twofa_wp2fa',
+		'wordfence'                           => 'twofa_wordfence',
+		'wordfence-login-security'            => 'twofa_wordfence',
+		'miniorange-2-factor-authentication'  => 'twofa_miniorange',
+		'google-authenticator'                => 'twofa_google_authenticator',
+		'all-in-one-wp-security-and-firewall' => 'twofa_simba',
+		'two-factor-authentication'           => 'twofa_simba',
+	);
+
+	/** 1.79.0: two-factor plugins whose enrolment can't be read here: with one active, nobody is reported as missing it. */
+	const TWOFA_UNREADABLE = array( 'wp-simple-firewall' );
+
+	/**
+	 * 1.79.0: per account, whether two-factor is set up: true (in a plugin read above), false (a readable plugin is
+	 * active and the account has nothing in any of them), null (no readable plugin, or one Relvato can't read is
+	 * active, such as Shield or Jetpack's WordPress.com sign-in). Plus which plugins were read and which couldn't be.
+	 */
+	private function twofa_status( array $ids ): array {
+		$active = array();
+		foreach ( (array) get_option( 'active_plugins', array() ) as $file ) {
+			$active[ strtok( (string) $file, '/' ) ] = true;
+		}
+		foreach ( array_keys( (array) get_site_option( 'active_sitewide_plugins', array() ) ) as $file ) {
+			$active[ strtok( (string) $file, '/' ) ] = true;
+		}
+		$readers = array();
+		foreach ( self::TWOFA_READERS as $slug => $reader ) {
+			if ( isset( $active[ $slug ] ) ) {
+				$readers[ $slug ] = $reader;
+			}
+		}
+		$unreadable = array();
+		foreach ( self::TWOFA_UNREADABLE as $slug ) {
+			if ( isset( $active[ $slug ] ) ) {
+				$unreadable[] = $slug;
+			}
+		}
+		if ( isset( $active['jetpack'] ) && in_array( 'sso', (array) get_option( 'jetpack_active_modules', array() ), true ) ) {
+			$unreadable[] = 'jetpack-sso'; // two-factor lives on WordPress.com, out of sight
+		}
+		$by_user = array();
+		foreach ( $ids as $id ) {
+			$id = (int) $id;
+			$on = false;
+			foreach ( array_unique( array_values( $readers ) ) as $reader ) {
+				if ( $this->$reader( $id ) ) {
+					$on = true;
+					break;
+				}
+			}
+			$by_user[ $id ] = $on ? true : ( ( $readers && ! $unreadable ) ? false : null );
+		}
+		return array( 'readers' => array_keys( $readers ), 'unreadable' => $unreadable, 'by_user' => $by_user );
+	}
+
+	/** Two Factor and Solid Security: an enabled provider that works (TOTP has its key, backup codes have codes left). */
+	private function twofa_two_factor( int $id ): bool {
+		$providers = get_user_meta( $id, '_two_factor_enabled_providers', true );
+		foreach ( is_array( $providers ) ? $providers : array() as $provider ) {
+			$provider = (string) $provider;
+			if ( 'Two_Factor_Dummy' === $provider ) {
+				continue; // a test provider
+			}
+			if ( 'Two_Factor_Totp' === $provider ) {
+				if ( metadata_exists( 'user', $id, '_two_factor_totp_key' ) ) {
+					return true; // only that a key exists — never the key
+				}
+				continue;
+			}
+			if ( 'Two_Factor_Backup_Codes' === $provider ) {
+				$codes = get_user_meta( $id, '_two_factor_backup_codes', true ); // stored hashed
+				if ( is_array( $codes ) && $codes ) {
+					return true;
+				}
+				continue;
+			}
+			return true; // Email and the other providers need nothing more
+		}
+		return false;
+	}
+
+	/** WP 2FA: the method the account set up (totp, email, passkeys…). */
+	private function twofa_wp2fa( int $id ): bool {
+		return '' !== trim( (string) get_user_meta( $id, 'wp_2fa_enabled_methods', true ) );
+	}
+
+	/** Wordfence Login Security (bundled or standalone): a row in its two-factor table. Only the row's id is read. */
+	private function twofa_wordfence( int $id ): bool {
+		global $wpdb;
+		static $table = null;
+		if ( null === $table ) {
+			$name  = $wpdb->base_prefix . 'wfls_2fa_secrets';
+			$table = ( $name === $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $name ) ) ) ? $name : ''; // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		}
+		if ( '' === $table ) {
+			return false;
+		}
+		return (bool) $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM %i WHERE user_id = %d LIMIT 1', $table, $id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+	}
+
+	/** miniOrange: set up through the plugin, with a method chosen. */
+	private function twofa_miniorange( int $id ): bool {
+		$d = get_user_meta( $id, 'mo2f_user_2fa_data', true );
+		return is_array( $d ) && isset( $d['mo_2factor_user_registration_status'] ) && 'MO_2_FACTOR_PLUGIN_SETTINGS' === $d['mo_2factor_user_registration_status'] && ! empty( $d['mo2f_configured_2FA_method'] );
+	}
+
+	/** Google Authenticator: switched on in the account's profile. */
+	private function twofa_google_authenticator( int $id ): bool {
+		return 'enabled' === trim( (string) get_user_option( 'googleauthenticator_enabled', $id ) );
+	}
+
+	/** All-In-One Security and Two Factor Authentication (Simba): turned on by the account. */
+	private function twofa_simba( int $id ): bool {
+		return (bool) get_user_meta( $id, 'tfa_enable_tfa', true );
+	}
+
+	/**
 	 * 1.35.0: other credentials that sign in without the login form, so 2FA and login limits never see them — what
 	 * an intruder leaves behind to get back in after the password is changed. WooCommerce REST API keys, and the
 	 * clients of the OAuth-server plugins (WP OAuth Server, miniOrange). Only for plugins that are active, capped,
@@ -3450,14 +3644,30 @@ final class Relvato_Plugin {
 			}
 		}
 
-		$config_path = file_exists( ABSPATH . 'wp-config.php' ) ? ABSPATH . 'wp-config.php' : dirname( ABSPATH ) . '/wp-config.php';
-		$config_perms = file_exists( $config_path ) ? ( (int) ( @fileperms( $config_path ) & 0777 ) ) : null;
+		// File permissions: Unix modes only. Windows reports 0666/0777-style modes that mean nothing here (1.79.0: null).
+		$unix_perms   = 'Windows' !== PHP_OS_FAMILY;
+		$config_path  = file_exists( ABSPATH . 'wp-config.php' ) ? ABSPATH . 'wp-config.php' : dirname( ABSPATH ) . '/wp-config.php';
+		$config_perms = ( $unix_perms && file_exists( $config_path ) ) ? ( (int) ( @fileperms( $config_path ) & 0777 ) ) : null;
+		// Whether PHP runs as wp-config.php's owner (suPHP, per-user PHP-FPM): then 640 or 600 still works and a
+		// world-readable file is worth tightening. When PHP runs as another user, "others can read" is often how the
+		// web server reads it at all, so Relvato says nothing. Null when it can't tell.
+		$config_owner_is_php = null;
+		if ( null !== $config_perms && function_exists( 'posix_geteuid' ) ) {
+			$owner = @fileowner( $config_path );
+			if ( false !== $owner ) {
+				$config_owner_is_php = ( posix_geteuid() === $owner );
+			}
+		}
+		$root_files     = $this->root_files();
+		$htaccess_perms = ( $unix_perms && isset( $root_files['.htaccess'] ) ) ? ( (int) ( @fileperms( $root_files['.htaccess'] ) & 0777 ) ) : null;
 
 		return array(
 			'leftovers'    => $leftovers,
 			'uploads_php'  => $uploads_php,
 			'missing_salts' => $missing_salts,
 			'config_perms' => $config_perms,
+			'config_owner_is_php' => $config_owner_is_php,
+			'htaccess_perms' => $htaccess_perms,
 			'config'       => array(
 				'file_editor'   => ! ( defined( 'DISALLOW_FILE_EDIT' ) && DISALLOW_FILE_EDIT ),
 				'file_mods'     => ! ( defined( 'DISALLOW_FILE_MODS' ) && DISALLOW_FILE_MODS ),
@@ -10883,6 +11093,7 @@ final class Relvato_Plugin {
 		delete_metadata( 'user', 0, 'relvato_verification_user', '', true );
 		delete_metadata( 'user', 0, 'relvato_last_login', '', true );
 		delete_option( 'relvato_login_tracking_since' );
+		delete_option( 'relvato_editor_tracking_since' );
 		// The Dashboard's one-off messages (relvato_flash_<user id>, two minutes each).
 		global $wpdb;
 		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s", $wpdb->esc_like( '_transient_relvato_flash_' ) . '%', $wpdb->esc_like( '_transient_timeout_relvato_flash_' ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- uninstall cleanup
