@@ -3,11 +3,11 @@
  * Plugin Name:       Relvato — Continuous Monitoring
  * Plugin URI:        https://www.relvato.com/platforms/wordpress
  * Description:       After every WordPress, plugin, theme or WooCommerce update, Relvato automatically re-tests key pages, checkout, forms, security and speed.
- * Version:           1.79.0
+ * Version:           1.79.2
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * WC requires at least: 8.0
- * WC tested up to:   11.2
+ * WC tested up to:   11.3
  * Author:            Relvato
  * Author URI:        https://www.relvato.com
  * License:           GPL-2.0-or-later
@@ -24,7 +24,7 @@ if ( defined( 'RELVATO_VERSION' ) ) {
 	return; // 1.68.0: another copy of Relvato is already active (two copies in two plugin folders).
 }
 
-define( 'RELVATO_VERSION', '1.79.0' );
+define( 'RELVATO_VERSION', '1.79.2' );
 define( 'RELVATO_DEBOUNCE_SECONDS', 60 ); // Batch update storms into one dispatch.
 // Relvato app origin — used before the plugin is connected (the Connect link).
 // Once connected, the endpoint from the connect token is preferred. Overridable via a define.
@@ -3608,8 +3608,9 @@ final class Relvato_Plugin {
 
 		// ── PHP where PHP shouldn't be: uploads is for media, and a .php file there is how a backdoor
 		//    survives a plugin being removed ─────────────────────────────────────────────────────────
-		$uploads_php = 0;
-		$upload_dir  = wp_upload_dir();
+		$uploads_php       = 0;
+		$uploads_php_paths = array(); // 1.79.2: which ones (inside uploads, at most 20), so the finding can name them
+		$upload_dir        = wp_upload_dir();
 		$upload_base = isset( $upload_dir['basedir'] ) ? $this->normalize_path( $upload_dir['basedir'] ) : '';
 		if ( $upload_base && is_dir( $upload_base ) ) {
 			try {
@@ -3625,13 +3626,15 @@ final class Relvato_Plugin {
 					// a webshell named index.php was skipped by name.
 					if ( $file->isFile() && $this->is_runnable_file( $file->getPathname(), $file->getFilename() ) ) {
 						$uploads_php++;
+						$uploads_php_paths[] = ltrim( substr( $this->normalize_path( $file->getPathname() ), strlen( $upload_base ) ), '/' );
 						if ( $uploads_php >= 20 ) {
 							break;
 						}
 					}
 				}
 			} catch ( \Exception $e ) { // phpcs:ignore
-				$uploads_php = 0; // unreadable tree — say nothing rather than something wrong
+				$uploads_php       = 0; // unreadable tree — say nothing rather than something wrong
+				$uploads_php_paths = array();
 			}
 		}
 
@@ -3664,6 +3667,9 @@ final class Relvato_Plugin {
 		return array(
 			'leftovers'    => $leftovers,
 			'uploads_php'  => $uploads_php,
+			'uploads_php_paths' => $uploads_php_paths,
+			// Where uploads are served from, so Relvato can ask the server (with a made-up name) whether it runs PHP there.
+			'uploads_url'  => isset( $upload_dir['baseurl'] ) ? (string) $upload_dir['baseurl'] : '',
 			'missing_salts' => $missing_salts,
 			'config_perms' => $config_perms,
 			'config_owner_is_php' => $config_owner_is_php,
@@ -3922,25 +3928,44 @@ final class Relvato_Plugin {
 		return ! $this->is_inert_php( (string) @file_get_contents( $path ) );
 	}
 
+	/**
+	 * Whether a placeholder index.php runs nothing: only comments ("Silence is golden"), a bare exit, and — 1.79.2 —
+	 * a "not found" / "forbidden" status line (header( 'HTTP/1.0 404 Not Found' ), http_response_code( 403 ), each
+	 * with literal arguments only). Security and cache plugins drop those to hide a folder; counting them as code
+	 * flagged good practice (support, 2026-11-15). A redirect (Location:), output or any other call still counts.
+	 */
 	private function is_inert_php( string $code ): bool {
 		if ( ! function_exists( 'token_get_all' ) ) {
 			return false;
 		}
-		$sig = array();
+		$status_fns = array( 'header', 'http_response_code' );
+		$sig        = array();
 		foreach ( @token_get_all( $code ) as $t ) {
 			if ( is_array( $t ) ) {
-				if ( in_array( $t[0], array( T_OPEN_TAG, T_CLOSE_TAG, T_COMMENT, T_DOC_COMMENT, T_WHITESPACE ), true ) ) {
+				if ( in_array( $t[0], array( T_OPEN_TAG, T_CLOSE_TAG, T_COMMENT, T_DOC_COMMENT, T_WHITESPACE, T_NS_SEPARATOR ), true ) ) {
 					continue;
 				}
 				if ( T_INLINE_HTML === $t[0] && '' === trim( $t[1] ) ) {
 					continue;
 				}
-				$sig[] = T_EXIT === $t[0] ? 'exit' : ( T_LNUMBER === $t[0] ? 'n' : 'x' );
-			} else {
+				if ( T_EXIT === $t[0] ) {
+					$sig[] = 'exit';
+				} elseif ( T_LNUMBER === $t[0] ) {
+					$sig[] = in_array( (int) $t[1], array( 403, 404, 410 ), true ) ? 'c' : 'n';
+				} elseif ( T_STRING === $t[0] || ( defined( 'T_NAME_FULLY_QUALIFIED' ) && T_NAME_FULLY_QUALIFIED === $t[0] ) ) {
+					$name  = strtolower( ltrim( $t[1], '\\' ) );
+					$sig[] = in_array( $name, $status_fns, true ) ? 'h' : ( in_array( $name, array( 'true', 'false' ), true ) ? 'b' : 'x' );
+				} elseif ( T_CONSTANT_ENCAPSED_STRING === $t[0] ) {
+					$sig[] = preg_match( '#^[\'"](?:HTTP/\d(?:\.\d)?\s+|Status:\s*)(?:403|404|410)\b#i', $t[1] ) ? 's' : 'x';
+				} else {
+					$sig[] = 'x';
+				}
+			} elseif ( '@' !== $t ) {
 				$sig[] = $t;
 			}
 		}
-		return in_array( implode( ' ', $sig ), array( '', 'exit', 'exit ;', 'exit ( ) ;', 'exit ( n ) ;' ), true );
+		// Status calls, then optionally an exit; nothing else.
+		return 1 === preg_match( '/^(?:(?:h \( s(?: , b(?: , c)?)? \) ;|h \( c \) ;) ?)*(?:exit(?: ;| \( \) ;| \( [nc] \) ;)?)?$/', implode( ' ', $sig ) );
 	}
 
 	/** wp-config.php, the root .htaccess and .user.ini — absolute paths of the ones that exist, by name.

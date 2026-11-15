@@ -5,8 +5,8 @@ Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 8.0
-WC tested up to: 11.2
-Stable tag: 1.79.0
+WC tested up to: 11.3
+Stable tag: 1.79.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -40,7 +40,7 @@ Five features are off until you turn them on in **Relvato → Settings**: the ac
 
 = Is Relvato free? What does the free plan include? =
 
-Yes, and it stays free: one site, 100 runs a month and every monitor except custom monitors and AI-feature monitors, with no card. On the free plan you start the runs, from WordPress or the Relvato app, or schedule them weekly. Paid plans re-run the monitors by themselves after every update, add daily and faster schedules and alerts, and cover more sites. See https://www.relvato.com/pricing.
+Yes, and it stays free: one site, 100 runs a month and every monitor except custom monitors and AI-feature monitors, with no card. On the free plan you start the runs, from WordPress or the Relvato app, or schedule them weekly. The free plan emails you each time a monitor starts failing. Paid plans re-run the monitors by themselves after every update, add daily and faster schedules and Slack, Teams and Discord alerts, and cover more sites. See https://www.relvato.com/pricing.
 
 = Does Relvato need my password or my customers' passwords? =
 
@@ -117,6 +117,13 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 
 == Changelog ==
 
+= 1.79.2 (2026-11-15) =
+* Fixed: an index.php in the uploads folder that only sends a "404 Not Found" or "403 Forbidden" status (as some security and cache plugins add, to hide a folder) is no longer counted as a PHP file by the exposure scan. A redirect or any other code still is.
+* Changed: the exposure scan names the PHP files it finds in the uploads folder (their paths inside uploads, at most 20), and says where uploads are served from so Relvato can tell whether the server refuses to run PHP there. Never their contents.
+
+= 1.79.1 (2026-11-13) =
+* Change: verified against WooCommerce 11.3. Relvato runs its plugin inside a real WordPress on every release, so this is a result rather than a claim.
+
 = 1.79.0 (2026-11-13) =
 * Added: the security review of accounts says which administrators have no two-factor sign-in set up, in Two Factor, Solid Security, WP 2FA, Wordfence Login Security, miniOrange, Google Authenticator or All-In-One Security. Only whether a method is set up is read, never a secret or a code.
 * Added: with the activity log on, editors' and authors' last sign-ins are kept too, and the accounts nobody has signed in as for 90 days are reported. Only those accounts are sent, and authors' sign-ins don't become activity log events.
@@ -138,18 +145,6 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 = 1.77.1 (2026-10-11) =
 * Fixed: wp-config.php is checked for malware patterns again (only the pattern's name is reported; 1.77.0 skipped it along with its hash).
 * Readme: says exactly what Relvato's requests can create or change — only its own test data, including how the test customer is signed in.
-
-= 1.77.0 (2026-10-11) =
-* Changed: Relvato never applies a fix or changes a plugin on its own. Fixes, plugin updates, rollbacks, deactivations and their undo are applied by an administrator under "Relvato suggests" in WordPress → Relvato (each needs the matching WordPress permission); the plugin then tells Relvato, which re-runs its monitors to verify the change. The routes Relvato's service used to apply them are removed.
-* Changed: during quarantine mode, pausing plugin and theme auto-updates is a tick box in WordPress → Relvato, set by an administrator.
-* Changed: Relvato's scheduled update window no longer runs on sites with this version; WordPress's own automatic updates keep working, and an update that breaks a monitor is offered as a one-click rollback in WordPress → Relvato.
-* Security: the plugin no longer reads the values of your WordPress keys and salts, and wp-config.php is no longer part of the file fingerprint. Every admin page is escaped as it's printed. The activity log and quarantine record a file-editor save only with WordPress's own check for that save.
-
-= 1.76.2 (2026-10-09) =
-* Changed: "Tested up to" is declared only in this readme, no longer in the plugin file's header, as WordPress.org now requires.
-
-= 1.76.1 (2026-10-09) =
-* Fixed: the Runs list heading ("The latest 5 runs") now translates correctly in languages whose singular form also covers numbers like 21.
 
 = Earlier versions =
 * The full history is at https://www.relvato.com/changelog
