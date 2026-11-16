@@ -3,7 +3,7 @@
  * Plugin Name:       Relvato — Continuous Monitoring
  * Plugin URI:        https://www.relvato.com/platforms/wordpress
  * Description:       After every WordPress, plugin, theme or WooCommerce update, Relvato automatically re-tests key pages, checkout, forms, security and speed.
- * Version:           1.79.2
+ * Version:           1.79.3
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * WC requires at least: 8.0
@@ -24,7 +24,7 @@ if ( defined( 'RELVATO_VERSION' ) ) {
 	return; // 1.68.0: another copy of Relvato is already active (two copies in two plugin folders).
 }
 
-define( 'RELVATO_VERSION', '1.79.2' );
+define( 'RELVATO_VERSION', '1.79.3' );
 define( 'RELVATO_DEBOUNCE_SECONDS', 60 ); // Batch update storms into one dispatch.
 // Relvato app origin — used before the plugin is connected (the Connect link).
 // Once connected, the endpoint from the connect token is preferred. Overridable via a define.
@@ -4615,9 +4615,9 @@ final class Relvato_Plugin {
 			// A plugin evaluating code (Code Snippets, WPCode) is doing its job; anything else evaluating code is not.
 			return 0 === strpos( $place, 'plugin:' ) ? '' : 'code evaluated by ' . $place;
 		}
-		// WordPress's drop-ins (object-cache.php, advanced-cache.php…) live loose in wp-content by design; a
+		// WordPress's drop-ins (object-cache.php, advanced-cache.php, 7.2's secrets.php…) live loose in wp-content by design; a
 		// changed one is theme-integrity's to flag (it fingerprints wp-content's root PHP).
-		$dropins = array( 'advanced-cache.php', 'object-cache.php', 'db.php', 'db-error.php', 'install.php', 'maintenance.php', 'php-error.php', 'fatal-error-handler.php', 'sunrise.php', 'blog-deleted.php', 'blog-inactive.php', 'blog-suspended.php' );
+		$dropins = array( 'advanced-cache.php', 'object-cache.php', 'db.php', 'db-error.php', 'install.php', 'maintenance.php', 'php-error.php', 'fatal-error-handler.php', 'secrets.php', 'sunrise.php', 'blog-deleted.php', 'blog-inactive.php', 'blog-suspended.php' );
 		if ( 'uploads' === $place || ( 0 === strpos( $place, 'content-root:' ) && ! in_array( substr( $place, 13 ), $dropins, true ) ) ) {
 			return 'code in ' . $place;
 		}

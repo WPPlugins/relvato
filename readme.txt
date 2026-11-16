@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 8.0
 WC tested up to: 11.3
-Stable tag: 1.79.2
+Stable tag: 1.79.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -116,6 +116,9 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 
 
 == Changelog ==
+
+= 1.79.3 (2026-11-16) =
+* Changed: wp-content/secrets.php, the Secrets API drop-in WordPress 7.2 adds (hosts use it to keep the encryption key in their own key manager), is treated like WordPress's other drop-ins, so code it hooks in is no longer reported as unexpected.
 
 = 1.79.2 (2026-11-15) =
 * Fixed: an index.php in the uploads folder that only sends a "404 Not Found" or "403 Forbidden" status (as some security and cache plugins add, to hide a folder) is no longer counted as a PHP file by the exposure scan. A redirect or any other code still is.
