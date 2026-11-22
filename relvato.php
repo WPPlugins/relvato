@@ -3,7 +3,7 @@
  * Plugin Name:       Relvato — Continuous Monitoring
  * Plugin URI:        https://www.relvato.com/platforms/wordpress
  * Description:       After every WordPress, plugin, theme or WooCommerce update, Relvato automatically re-tests key pages, checkout, forms, security and speed.
- * Version:           1.79.3
+ * Version:           1.80.0
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * WC requires at least: 8.0
@@ -24,7 +24,7 @@ if ( defined( 'RELVATO_VERSION' ) ) {
 	return; // 1.68.0: another copy of Relvato is already active (two copies in two plugin folders).
 }
 
-define( 'RELVATO_VERSION', '1.79.3' );
+define( 'RELVATO_VERSION', '1.80.0' );
 define( 'RELVATO_DEBOUNCE_SECONDS', 60 ); // Batch update storms into one dispatch.
 // Relvato app origin — used before the plugin is connected (the Connect link).
 // Once connected, the endpoint from the connect token is preferred. Overridable via a define.
@@ -635,7 +635,7 @@ final class Relvato_Plugin {
 		$state = array(
 			'until'       => $until,
 			'session'     => $session,
-			'cron_seen'   => $fresh || empty( $state['cron_seen'] ) ? $this->cron_hooks( get_option( 'cron', array() ) ) : $state['cron_seen'],
+			'cron_seen'   => $fresh || empty( $state['cron_seen'] ) ? $this->cron_hooks( $this->cron_all() ) : $state['cron_seen'],
 		);
 		update_option( 'relvato_quarantine', $state, true );
 		$out = array( 'ok' => true, 'active' => true, 'until' => $until, 'paused' => $this->updates_paused() );
@@ -730,7 +730,7 @@ final class Relvato_Plugin {
 		foreach ( self::QUARANTINE_OPTIONS as $name ) {
 			$options[ $name ] = $this->quarantine_option_value( $name, get_option( $name ) );
 		}
-		return array( 'admins' => $admins, 'options' => $options, 'cron' => $this->cron_hooks( get_option( 'cron', array() ) ) );
+		return array( 'admins' => $admins, 'options' => $options, 'cron' => $this->cron_hooks( $this->cron_all() ) );
 	}
 
 	private function fingerprint_load(): array {
@@ -4393,6 +4393,8 @@ final class Relvato_Plugin {
 
 	/** Verify WordPress core (and, best-effort/bounded, wp.org plugins) against official checksums. */
 	public function rest_file_integrity( $request ) {
+		// 1.80.0: first, so WordPress's list of scheduled tasks and the database are read as close together as possible.
+		$cloaking = $this->cloaking_report( isset( $GLOBALS['wp_filter'] ) ? $GLOBALS['wp_filter'] : array() );
 		require_once ABSPATH . 'wp-admin/includes/update.php';
 		global $wp_version, $wp_local_package;
 		$locale         = isset( $wp_local_package ) ? $wp_local_package : 'en_US';
@@ -4479,7 +4481,11 @@ final class Relvato_Plugin {
 			// 1.16.0: code that runs from where no plugin, theme or WordPress put it — see hidden_code_report().
 			'hidden_code'      => $this->hidden_code_report(),
 			// 1.78.0: scheduled tasks no code answers, and tasks carrying code in their arguments — see cron_report().
-			'cron'             => $this->cron_report( function_exists( '_get_cron_array' ) ? (array) _get_cron_array() : array(), isset( $GLOBALS['wp_filter'] ) ? $GLOBALS['wp_filter'] : array() ),
+			// 1.80.0: tasks a filter hides from WordPress's own list are looked at too (cron_all()).
+			'cron'             => $this->cron_report( $this->cron_all(), isset( $GLOBALS['wp_filter'] ) ? $GLOBALS['wp_filter'] : array() ),
+			// 1.80.0: scheduled tasks and posts hidden from WordPress's own lists, and the code hooked into the filters that
+			// decide what WordPress lists — see cloaking_report(). Read first, before the slow checksum requests.
+			'cloaking'         => $cloaking,
 			// 1.26.0: options whose stored text registers a service worker (a header/footer injection, widget HTML).
 			'service_worker_options' => $this->service_worker_options( $this->service_worker_option_rows() ),
 			'plugins_watched_since' => $arrivals['since'],
@@ -4530,7 +4536,8 @@ final class Relvato_Plugin {
 		if ( preg_match( '/^(.*?)\(\d+\) : (eval\(\)\'d|runtime-created function)/', $file, $m ) ) {
 			return array( 'file' => $m[1], 'eval' => true, 'runtime' => false );
 		}
-		return array( 'file' => $file, 'eval' => false, 'runtime' => false );
+		// 1.80.0: and the line it starts on, so a finding points at the exact place.
+		return array( 'file' => $file, 'eval' => false, 'runtime' => false, 'line' => (int) $ref->getStartLine() );
 	}
 
 	/** A file's place in the install: core | plugin:<slug> | mu-plugin:<name> | theme:<slug> | uploads |
@@ -4666,6 +4673,201 @@ final class Relvato_Plugin {
 			}
 		}
 		return array( 'total' => $total, 'orphans' => $orphans, 'payload' => $payload );
+	}
+
+	/* ---------------- Cloaking (1.80.0): what WordPress lists, compared with what is there ---------------- */
+
+	/**
+	 * Filters that decide what WordPress lists: the Users screen (pre_user_query, users_list_table_query_args), the Plugins
+	 * screen (all_plugins), WordPress's own list of scheduled tasks (pre_option_cron, option_cron, and pre_option and
+	 * alloptions, which every option read goes through) and every database query (query). Few plugins need them; malware
+	 * hooks them to stay out of sight.
+	 */
+	const CLOAK_FILTERS = array( 'pre_user_query', 'users_list_table_query_args', 'all_plugins', 'pre_option_cron', 'option_cron', 'pre_option', 'alloptions', 'query' );
+	/** The filters that can change which scheduled tasks WordPress reads. */
+	const CRON_LIST_FILTERS = array( 'pre_option_cron', 'option_cron', 'pre_option', 'alloptions', 'query' );
+	/** The filters that can change what a posts query returns. Many plugins use them, so they're named only when posts are missing. */
+	const POST_LIST_FILTERS = array( 'pre_get_posts', 'posts_where', 'posts_join', 'posts_clauses', 'posts_request', 'posts_pre_query', 'posts_results', 'the_posts', 'query' );
+
+	/**
+	 * 1.80.0: what WordPress lists, compared with what is there. Malware hides its administrator from the Users screen,
+	 * itself from the Plugins screen, the scheduled task that reinstalls it from WordPress's list of tasks, and its spam
+	 * pages from the Posts screen, by filtering what each list reads. Administrators and plugins are compared elsewhere
+	 * (rest_user_audit, plugin_arrival_report); this compares the scheduled tasks and the posts, and names the code hooked
+	 * into the filters that do the hiding, traced to its file and line. A filter added only inside wp-admin (behind
+	 * is_admin()) isn't registered on this request, so it isn't seen.
+	 */
+	public function cloaking_report( $filters ) {
+		$raw  = $this->raw_cron();
+		$cron = null;
+		if ( null !== $raw ) {
+			$hidden = $this->cron_hidden_hooks( $raw, function_exists( '_get_cron_array' ) ? (array) _get_cron_array() : array() );
+			$cron   = array( 'hidden' => $hidden, 'by' => $hidden ? $this->filter_callers( self::CRON_LIST_FILTERS, $filters ) : array() );
+		}
+		$posts = null;
+		try {
+			$posts = $this->posts_listing_report();
+		} catch ( \Throwable $e ) {
+			$posts = null; // a plugin's query filter throwing must not cost the rest of the scan
+		}
+		if ( $posts && $posts['listed'] < $posts['in_db'] ) {
+			$posts['by'] = $this->filter_callers( self::POST_LIST_FILTERS, $filters );
+		}
+		return array( 'filters' => $this->filter_callers( self::CLOAK_FILTERS, $filters ), 'cron' => $cron, 'posts' => $posts );
+	}
+
+	/**
+	 * Who is hooked into these filters: each callback traced to the file (relative to the WordPress folder) and line that
+	 * defines it. WordPress's own code and Relvato's are left out. Pure on $filters ($wp_filter). Bounded: 40.
+	 */
+	public function filter_callers( $hooks, $filters ) {
+		$self = $this->code_place( __FILE__ );
+		$abs  = rtrim( str_replace( '\\', '/', ABSPATH ), '/' ) . '/';
+		$out  = array();
+		$seen = array();
+		foreach ( (array) $hooks as $hook ) {
+			if ( ! isset( $filters[ $hook ] ) ) {
+				continue;
+			}
+			$wp_hook   = $filters[ $hook ];
+			$callbacks = is_object( $wp_hook ) && isset( $wp_hook->callbacks ) ? $wp_hook->callbacks : ( is_array( $wp_hook ) ? $wp_hook : array() );
+			foreach ( (array) $callbacks as $by_priority ) {
+				foreach ( (array) $by_priority as $entry ) {
+					if ( ! isset( $entry['function'] ) ) {
+						continue;
+					}
+					$origin = $this->code_origin( $entry['function'] );
+					if ( $origin['runtime'] ) {
+						$place = 'runtime';
+						$where = '';
+					} elseif ( '' === $origin['file'] ) {
+						continue; // PHP's own functions
+					} else {
+						$place = $this->code_place( $origin['file'] );
+						$file  = str_replace( '\\', '/', $origin['file'] );
+						$where = ( 0 === strpos( $file, $abs ) ? substr( $file, strlen( $abs ) ) : basename( $file ) )
+							. ( ! empty( $origin['line'] ) ? ':' . $origin['line'] : '' )
+							. ( $origin['eval'] ? ' (evaluated code)' : '' );
+					}
+					if ( 'core' === $place || $self === $place ) {
+						continue;
+					}
+					$key = $hook . '|' . $place . '|' . $where;
+					if ( isset( $seen[ $key ] ) ) {
+						continue;
+					}
+					$seen[ $key ] = true;
+					$out[]        = array( 'hook' => (string) $hook, 'place' => $place, 'where' => $where );
+					if ( count( $out ) >= 40 ) {
+						return $out;
+					}
+				}
+			}
+		}
+		return $out;
+	}
+
+	/** Scheduled tasks in the stored value that WordPress's own (filtered) list leaves out. Pure. Bounded: 20. */
+	public function cron_hidden_hooks( $raw, $listed ) {
+		$shown  = array_flip( $this->cron_hooks( $listed ) );
+		$hidden = array();
+		foreach ( $this->cron_hooks( $raw ) as $hook ) {
+			if ( ! isset( $shown[ $hook ] ) ) {
+				$hidden[] = $hook;
+				if ( count( $hidden ) >= 20 ) {
+					break;
+				}
+			}
+		}
+		return $hidden;
+	}
+
+	/** WordPress's scheduled tasks as stored in the database, read past the filters on the option. Null when unreadable. */
+	private function raw_cron() {
+		global $wpdb;
+		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) || ! function_exists( 'is_serialized' ) ) {
+			return null;
+		}
+		$value = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", 'cron' ) );
+		if ( ! is_string( $value ) || ! is_serialized( $value ) ) {
+			return null;
+		}
+		$cron = @unserialize( $value, array( 'allowed_classes' => false ) ); // phpcs:ignore
+		return is_array( $cron ) ? $cron : null;
+	}
+
+	/** Every scheduled task: WordPress's own list, plus any the stored value holds that a filter hides from it. */
+	private function cron_all() {
+		$all = function_exists( '_get_cron_array' ) ? (array) _get_cron_array() : (array) get_option( 'cron', array() );
+		foreach ( (array) $this->raw_cron() as $ts => $events ) {
+			if ( ! is_array( $events ) || ( isset( $all[ $ts ] ) && ! is_array( $all[ $ts ] ) ) ) {
+				continue;
+			}
+			foreach ( $events as $hook => $instances ) {
+				if ( ! isset( $all[ $ts ][ $hook ] ) ) {
+					$all[ $ts ][ $hook ] = $instances;
+				}
+			}
+		}
+		return $all;
+	}
+
+	/**
+	 * Posts and pages in the database that WordPress's own posts query leaves out. The Posts and Pages screens list through
+	 * that query, and malware filters it to keep the spam pages it publishes out of sight. Counts first; IDs only when they
+	 * differ, among the newest 1,000. IDs, types, statuses and dates only, never titles or content. Null when WordPress's
+	 * query isn't available.
+	 */
+	private function posts_listing_report() {
+		global $wpdb;
+		if ( ! class_exists( 'WP_Query' ) || ! isset( $wpdb ) || ! is_object( $wpdb ) ) {
+			return null;
+		}
+		$types = array( 'post', 'page' );
+		$stati = array( 'publish', 'future', 'draft', 'pending', 'private' );
+		$in_db = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type IN (%s, %s) AND post_status IN (%s, %s, %s, %s, %s)", array_merge( $types, $stati ) ) );
+		$args  = array(
+			'post_type'              => $types,
+			'post_status'            => $stati,
+			'fields'                 => 'ids',
+			'ignore_sticky_posts'    => true,
+			'suppress_filters'       => false,
+			'update_post_meta_cache' => false,
+			'update_post_term_cache' => false,
+			'orderby'                => 'ID',
+			'order'                  => 'DESC',
+		);
+		$count  = new WP_Query( array_merge( $args, array( 'posts_per_page' => 1 ) ) );
+		$listed = (int) $count->found_posts;
+		$out    = array( 'in_db' => $in_db, 'listed' => $listed, 'hidden' => array() );
+		if ( $listed >= $in_db ) {
+			return $out;
+		}
+		$rows = (array) $wpdb->get_results( $wpdb->prepare( "SELECT ID, post_type, post_status, post_date FROM {$wpdb->posts} WHERE post_type IN (%s, %s) AND post_status IN (%s, %s, %s, %s, %s) ORDER BY ID DESC LIMIT 1000", array_merge( $types, $stati ) ), ARRAY_A );
+		$ids  = array_map( 'intval', wp_list_pluck( $rows, 'ID' ) );
+		$seen = array();
+		if ( $ids ) {
+			$some = new WP_Query( array_merge( $args, array( 'post__in' => $ids, 'posts_per_page' => count( $ids ), 'no_found_rows' => true ) ) );
+			$seen = (array) $some->posts;
+		}
+		$out['hidden'] = $this->posts_hidden_rows( $rows, $seen );
+		return $out;
+	}
+
+	/** The rows a posts query didn't return, as {id, type, status, date}. Pure. Bounded: 20. */
+	public function posts_hidden_rows( $rows, $listed_ids ) {
+		$shown = array_flip( array_map( 'intval', (array) $listed_ids ) );
+		$out   = array();
+		foreach ( (array) $rows as $r ) {
+			$id = isset( $r['ID'] ) ? (int) $r['ID'] : 0;
+			if ( $id && ! isset( $shown[ $id ] ) ) {
+				$out[] = array( 'id' => $id, 'type' => (string) $r['post_type'], 'status' => (string) $r['post_status'], 'date' => substr( (string) $r['post_date'], 0, 10 ) );
+				if ( count( $out ) >= 20 ) {
+					break;
+				}
+			}
+		}
+		return $out;
 	}
 
 	/**

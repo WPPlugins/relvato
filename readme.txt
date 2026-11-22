@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 8.0
 WC tested up to: 11.3
-Stable tag: 1.79.3
+Stable tag: 1.80.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -103,7 +103,7 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 * Every six hours the plugin sends its version, which well-known plugins are active, by name (for example Yoast SEO, Wordfence, WP Rocket, WooCommerce, a form or caching plugin), the active theme, the search visibility setting, whether its REST routes can be reached (and if not, which plugin blocks them) and which of the features above are on.
 * When you open the Relvato pages in WordPress, the plugin fetches your monitors' status and Relvato's suggestions, and sends the actions you start there (such as running a monitor).
 * When an administrator applies a suggestion there, the plugin first asks app.relvato.com to start a plugin update or deactivation (so Relvato can verify it), then reports what was applied: which suggestion, whether it worked (and WordPress's error if not), the hardening settings now on, and the WordPress user who applied it. A quarantine's auto-update pause, a released update hold and an undo are reported the same way.
-* Relvato's monitors call the plugin's own REST routes, signed with your site's secret, to read results such as WooCommerce health, file checksums and installed plugin versions. The file and theme integrity monitors also read which files look out of place: the names, sizes and dates of PHP files in the WordPress root that WordPress doesn't ship, the names of folders in the plugins folder that hold PHP but no plugin, the locations of .htaccess and .user.ini files under wp-content, the names of scheduled tasks, and the names of any malware patterns found — never a file's or a task's contents. The exposure scan also reads the permissions of wp-config.php and the root .htaccess, and whether PHP runs as wp-config.php's owner. None of them can change plugins, themes, settings or code; the only things they create or change are Relvato's own test data (the test customer below, test orders, form-test entries and test emails). The security review of accounts reads the administrator and other privileged accounts (login name, display name, roles, when the account was created, the domain of its email address and the names of its application passwords), whether each administrator has two-factor sign-in set up in a two-factor plugin the site runs (only whether a method is set up, never a secret or a code), and the ways in that skip the login form: WooCommerce REST API keys (their description, owner, access and the last characters WooCommerce shows) and OAuth clients. Administrator passwords and API keys are never sent.
+* Relvato's monitors call the plugin's own REST routes, signed with your site's secret, to read results such as WooCommerce health, file checksums and installed plugin versions. The file and theme integrity monitors also read which files look out of place: the names, sizes and dates of PHP files in the WordPress root that WordPress doesn't ship, the names of folders in the plugins folder that hold PHP but no plugin, the locations of .htaccess and .user.ini files under wp-content, the names of scheduled tasks (including any a filter hides from WordPress's own list), the ID, type, status and date of any post or page WordPress's own posts query leaves out, the file and line of code hooked into the filters that decide what WordPress lists, and the names of any malware patterns found — never a file's, a task's or a post's contents. The exposure scan also reads the permissions of wp-config.php and the root .htaccess, and whether PHP runs as wp-config.php's owner. None of them can change plugins, themes, settings or code; the only things they create or change are Relvato's own test data (the test customer below, test orders, form-test entries and test emails). The security review of accounts reads the administrator and other privileged accounts (login name, display name, roles, when the account was created, the domain of its email address and the names of its application passwords), whether each administrator has two-factor sign-in set up in a two-factor plugin the site runs (only whether a method is set up, never a secret or a code), and the ways in that skip the login form: WooCommerce REST API keys (their description, owner, access and the last characters WooCommerce shows) and OAuth clients. Administrator passwords and API keys are never sent.
 * While **Test login** is on (off until you turn it on), the plugin keeps one dedicated test customer account (it creates it as a customer, or a subscriber without WooCommerce; never an administrator, and it refuses any account that can do more than shop). For logged-in monitors, a request signed by Relvato signs Relvato's browser in as that account (a session cookie, nothing stored). To test the real login form, Relvato can ask for that account's login: the plugin sets a new random password on it and returns the username and that password over the signed connection. Relvato can also have WordPress send that account's lost-password email (to the Relvato test inbox), to check the reset email goes out. No other account's password is set or sent.
 * While **AI assistant abilities** are on, an AI assistant working in your WordPress admin (as an administrator) can ask the plugin for the site's status, its monitors or the fix brief for a run, or start monitors; each request goes to app.relvato.com, and nothing is sent until an assistant asks.
 * While connected, your homepage carries `<meta name="relvato-site">` with your Relvato site's ID, so Relvato can confirm the connection from outside. It isn't a link and shows nothing to visitors.
@@ -116,6 +116,12 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 
 
 == Changelog ==
+
+= 1.80.0 (2026-11-22) =
+* Added: file integrity compares WordPress's own list of scheduled tasks with the list stored in the database, and reports a task that a filter hides from WordPress, naming the code that hides it (file and line). Malware hides the task that reinstalls it this way.
+* Added: file integrity compares the posts and pages in the database with what WordPress's own posts query returns, and reports any it leaves out (by ID, type, status and date, never the title or content), naming the code that filters the query. Malware hides the spam pages it publishes this way.
+* Added: file integrity names the code hooked into the filters that decide what WordPress lists: the Users screen, the Plugins screen, the scheduled tasks and every database query, with its file and line.
+* Changed: the scan for scheduled tasks that carry code, and the scheduled tasks quarantine mode compares, now include tasks a filter hides from WordPress's list.
 
 = 1.79.3 (2026-11-16) =
 * Changed: wp-content/secrets.php, the Secrets API drop-in WordPress 7.2 adds (hosts use it to keep the encryption key in their own key manager), is treated like WordPress's other drop-ins, so code it hooks in is no longer reported as unexpected.
@@ -144,10 +150,6 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 
 = 1.77.2 (2026-10-15) =
 * Changed: Relvato is now on WordPress.org, and the plugin updates from there like any other. Sites that installed it from relvato.com move over with this version; nothing to do.
-
-= 1.77.1 (2026-10-11) =
-* Fixed: wp-config.php is checked for malware patterns again (only the pattern's name is reported; 1.77.0 skipped it along with its hash).
-* Readme: says exactly what Relvato's requests can create or change — only its own test data, including how the test customer is signed in.
 
 = Earlier versions =
 * The full history is at https://www.relvato.com/changelog
