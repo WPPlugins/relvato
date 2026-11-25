@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 8.0
 WC tested up to: 11.3
-Stable tag: 1.80.0
+Stable tag: 1.80.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -117,6 +117,9 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 
 == Changelog ==
 
+= 1.80.1 (2026-11-25) =
+* Fixed: code that runs from a file outside the WordPress folder (a file the host loads before WordPress, or a plugin installed through a link to another folder) was reported as code in a file in the WordPress root. It's no longer reported; a PHP file really in the root still is.
+
 = 1.80.0 (2026-11-22) =
 * Added: file integrity compares WordPress's own list of scheduled tasks with the list stored in the database, and reports a task that a filter hides from WordPress, naming the code that hides it (file and line). Malware hides the task that reinstalls it this way.
 * Added: file integrity compares the posts and pages in the database with what WordPress's own posts query returns, and reports any it leaves out (by ID, type, status and date, never the title or content), naming the code that filters the query. Malware hides the spam pages it publishes this way.
@@ -138,18 +141,6 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 * Added: with the activity log on, editors' and authors' last sign-ins are kept too, and the accounts nobody has signed in as for 90 days are reported. Only those accounts are sent, and authors' sign-ins don't become activity log events.
 * Added: the exposure scan reports a .htaccess every account on the server can change, and a wp-config.php other accounts can read where PHP runs as its owner.
 * Fixed: on Windows servers, file permissions aren't reported any more. Windows doesn't use them, so a "writable by anyone" warning there was wrong.
-
-= 1.78.0 (2026-10-23) =
-* Added: "Sign everyone out" under Relvato suggests in WordPress → Relvato, offered during quarantine or after a compromise finding. It ends every signed-in session except yours (staff by default, customers too when you tick it) and revokes the application passwords you tick. It can't be undone.
-* Added: file integrity reports PHP files in the WordPress root that WordPress doesn't ship, with their size, date and the names of any malware patterns found. Code that runs from such a file is reported as hidden code.
-* Added: file integrity reports folders and files in wp-content/plugins that hold PHP but aren't a plugin WordPress lists, so they never show in the Plugins screen. Code that runs from one is reported as hidden code.
-* Added: the theme integrity monitor looks at .htaccess and .user.ini files anywhere in wp-content, not only at the root, for malware rules, including the "lock" that blocks every PHP file except a few, and reports files copied into many folders.
-* Added: file integrity reports scheduled tasks no code answers, and tasks that carry code in their arguments.
-* Changed: PHP in uploads is found under every extension PHP runs (.phtml, .phar, .php7 and the rest), and an index.php counts unless it's an empty placeholder.
-* Privacy: these monitors report names, sizes, dates, locations and the names of patterns and tasks, never the contents of a file or a task.
-
-= 1.77.2 (2026-10-15) =
-* Changed: Relvato is now on WordPress.org, and the plugin updates from there like any other. Sites that installed it from relvato.com move over with this version; nothing to do.
 
 = Earlier versions =
 * The full history is at https://www.relvato.com/changelog

@@ -3,7 +3,7 @@
  * Plugin Name:       Relvato — Continuous Monitoring
  * Plugin URI:        https://www.relvato.com/platforms/wordpress
  * Description:       After every WordPress, plugin, theme or WooCommerce update, Relvato automatically re-tests key pages, checkout, forms, security and speed.
- * Version:           1.80.0
+ * Version:           1.80.1
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * WC requires at least: 8.0
@@ -24,7 +24,7 @@ if ( defined( 'RELVATO_VERSION' ) ) {
 	return; // 1.68.0: another copy of Relvato is already active (two copies in two plugin folders).
 }
 
-define( 'RELVATO_VERSION', '1.80.0' );
+define( 'RELVATO_VERSION', '1.80.1' );
 define( 'RELVATO_DEBOUNCE_SECONDS', 60 ); // Batch update storms into one dispatch.
 // Relvato app origin — used before the plugin is connected (the Connect link).
 // Once connected, the endpoint from the connect token is preferred. Overridable via a define.
@@ -4541,11 +4541,16 @@ final class Relvato_Plugin {
 	}
 
 	/** A file's place in the install: core | plugin:<slug> | mu-plugin:<name> | theme:<slug> | uploads |
-	 *  content-root:<name> | other:<path relative to ABSPATH>. */
+	 *  content-root:<name> | other:<path relative to ABSPATH> | outside:<file name> (outside the WordPress folder). */
 	public function code_place( $file ) {
 		$f    = str_replace( '\\', '/', (string) $file );
 		$norm = function ( $d ) { return rtrim( str_replace( '\\', '/', (string) $d ), '/' ) . '/'; };
 		$abs     = $norm( ABSPATH );
+		// A file's path can come with symlinks followed while ABSPATH doesn't (or the other way round): the same place.
+		$real = realpath( ABSPATH );
+		if ( $real && $norm( $real ) !== $abs && 0 === strpos( $f, $norm( $real ) ) ) {
+			$f = $abs . substr( $f, strlen( $norm( $real ) ) );
+		}
 		$plugins = $norm( defined( 'WP_PLUGIN_DIR' ) ? WP_PLUGIN_DIR : ABSPATH . 'wp-content/plugins' );
 		$mu      = $norm( defined( 'WPMU_PLUGIN_DIR' ) ? WPMU_PLUGIN_DIR : ABSPATH . 'wp-content/mu-plugins' );
 		$content = $norm( defined( 'WP_CONTENT_DIR' ) ? WP_CONTENT_DIR : ABSPATH . 'wp-content' );
@@ -4564,7 +4569,10 @@ final class Relvato_Plugin {
 		if ( 0 === strpos( $f, $uploads ) ) { return 'uploads'; }
 		if ( 0 === strpos( $f, $content ) && false === strpos( substr( $f, strlen( $content ) ), '/' ) ) { return 'content-root:' . substr( $f, strlen( $content ) ); }
 		if ( 0 === strpos( $f, $abs . 'wp-includes/' ) || 0 === strpos( $f, $abs . 'wp-admin/' ) ) { return 'core'; }
-		return 'other:' . ( 0 === strpos( $f, $abs ) ? substr( $f, strlen( $abs ) ) : basename( $f ) );
+		// 1.80.1: a file outside the WordPress folder (a symlinked plugin, the host's or Composer's code) is never the root. It
+		// was "other:<name>", which read as a loose root file: a host's loader.php was reported as a backdoor next to wp-login.php.
+		if ( 0 !== strpos( $f, $abs ) ) { return 'outside:' . basename( $f ); }
+		return 'other:' . substr( $f, strlen( $abs ) );
 	}
 
 	/** A root file that isn't WordPress's own: not in the core checksum list (cached per request), not wp-config.php,
@@ -4609,7 +4617,7 @@ final class Relvato_Plugin {
 		$place = $this->code_place( $origin['file'] );
 		// 1.78.0: code defined in a file loose in the WordPress root that isn't one of WordPress's own (a backdoor next to
 		// wp-login.php hooking into every request). Files outside the WordPress folder (a Composer vendor/ in a
-		// Bedrock-style install) are left alone: "other:" with a slash or outside ABSPATH isn't the root.
+		// Bedrock-style install) are left alone: "other:" with a slash, or "outside:", isn't the root.
 		if ( 0 === strpos( $place, 'other:' ) && false === strpos( substr( $place, 6 ), '/' ) && $this->is_root_extra( substr( $place, 6 ) ) ) {
 			return 'code in a file in the WordPress root (' . substr( $place, 6 ) . ')';
 		}
