@@ -3,7 +3,7 @@
  * Plugin Name:       Relvato — Continuous Monitoring
  * Plugin URI:        https://www.relvato.com/platforms/wordpress
  * Description:       After every WordPress, plugin, theme or WooCommerce update, Relvato automatically re-tests key pages, checkout, forms, security and speed.
- * Version:           1.80.1
+ * Version:           1.80.3
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * WC requires at least: 8.0
@@ -24,7 +24,7 @@ if ( defined( 'RELVATO_VERSION' ) ) {
 	return; // 1.68.0: another copy of Relvato is already active (two copies in two plugin folders).
 }
 
-define( 'RELVATO_VERSION', '1.80.1' );
+define( 'RELVATO_VERSION', '1.80.3' );
 define( 'RELVATO_DEBOUNCE_SECONDS', 60 ); // Batch update storms into one dispatch.
 // Relvato app origin — used before the plugin is connected (the Connect link).
 // Once connected, the endpoint from the connect token is preferred. Overridable via a define.
@@ -61,6 +61,15 @@ final class Relvato_Plugin {
 
 	/** Each plugin's version just before WordPress started installing over it, this request (upgrader_pre_install). */
 	private $pre_install_versions = array();
+
+	/** 1.80.3: true while Relvato's own rollback reinstalls a plugin — that reinstall isn't an update to take a layout for. */
+	private $rolling_back = false;
+
+	/** 1.80.3: the database's layout, read once per request (schema_snapshot). */
+	private $schema_now = null;
+
+	/** 1.80.3: which kept layout this request's plugin updates share (a bulk update takes one, before the first). */
+	private $schema_taken = null;
 
 	/** The Relvato admin pages' hook suffixes (register_settings_page), where enqueue_admin_assets loads its files. */
 	private $admin_pages = array();
@@ -110,6 +119,11 @@ final class Relvato_Plugin {
 		// A plugin wordpress.org can't give back (a paid/vendor plugin) is zipped before any update replaces
 		// it — whoever runs the update — so Relvato can restore it if the update breaks a check.
 		add_filter( 'upgrader_pre_install', array( $this, 'backup_before_plugin_update' ), 5, 2 );
+		// 1.80.3: a newly activated plugin's tables are its own, never an earlier update's (note_schema_boundary).
+		add_action( 'activate_plugin', array( $this, 'note_schema_boundary' ), 5, 1 );
+		add_action( 'pre_uninstall_plugin', array( $this, 'note_schema_cut' ), 5, 0 ); // before uninstall.php drops its tables
+		add_action( 'wp_initialize_site', array( $this, 'note_schema_cut' ), 1, 0 ); // before a new network site gets its tables
+		add_action( 'relvato_report_schema', array( $this, 'report_schema_change' ), 10, 1 );
 		// Background auto-updates that fail before installing (a refused download) never reach
 		// upgrader_process_complete; their results arrive here.
 		add_action( 'automatic_updates_complete', array( $this, 'on_auto_updates_complete' ), 10, 1 );
@@ -2941,7 +2955,90 @@ final class Relvato_Plugin {
 				$out['hpos']['incompatible'] = null; // couldn't ask — never reported as "none"
 			}
 		}
+
+		// 1.80.3: does WooCommerce agree with the payment provider, as far as an order itself can tell? Orders marked paid
+		// with no transaction ID from a gateway that records one on its other orders, and orders still waiting for payment
+		// that already carry one. The last 7 days of checkout orders, test orders aside. Order and gateway IDs only.
+		$payments = get_transient( 'relvato_payments_check' );
+		if ( ! is_array( $payments ) ) {
+			$payments = self::payment_mismatches( $this->recent_payment_rows( $now ), $now );
+			set_transient( 'relvato_payments_check', $payments, HOUR_IN_SECONDS ); // a 7-day read: an hour old is still current
+		}
+		$out['payments'] = $payments;
 		return new WP_REST_Response( $out, 200 );
+	}
+
+	/** 1.80.3: the last 7 days' paid, pending and cancelled orders (at most 2000, newest first), with what reconciling them needs. */
+	private function recent_payment_rows( int $now ): array {
+		global $wpdb;
+		$from = gmdate( 'Y-m-d H:i:s', $now - 7 * DAY_IN_SECONDS );
+		if ( $this->orders_in_hpos() ) {
+			$sql  = "SELECT o.id, o.status, o.date_created_gmt AS created, o.payment_method AS gw, o.transaction_id AS tx, o.total_amount AS total, od.created_via AS via, od.date_paid_gmt AS paid FROM {$wpdb->prefix}wc_orders o LEFT JOIN {$wpdb->prefix}wc_order_operational_data od ON od.order_id = o.id WHERE o.type = 'shop_order' AND o.status IN ('wc-processing','wc-completed','wc-pending','wc-cancelled') AND o.date_created_gmt >= %s AND NOT EXISTS (SELECT 1 FROM {$wpdb->prefix}wc_orders_meta m WHERE m.order_id = o.id AND m.meta_key = '_relvato_test') ORDER BY o.id DESC LIMIT 2000";
+			$args = array( $from );
+		} else {
+			$sql  = "SELECT p.ID AS id, p.post_status AS status, p.post_date_gmt AS created, gw.meta_value AS gw, tx.meta_value AS tx, tot.meta_value AS total, via.meta_value AS via, paid.meta_value AS paid FROM {$wpdb->posts} p LEFT JOIN {$wpdb->postmeta} gw ON gw.post_id = p.ID AND gw.meta_key = '_payment_method' LEFT JOIN {$wpdb->postmeta} tx ON tx.post_id = p.ID AND tx.meta_key = '_transaction_id' LEFT JOIN {$wpdb->postmeta} tot ON tot.post_id = p.ID AND tot.meta_key = '_order_total' LEFT JOIN {$wpdb->postmeta} via ON via.post_id = p.ID AND via.meta_key = '_created_via' LEFT JOIN {$wpdb->postmeta} paid ON paid.post_id = p.ID AND paid.meta_key = '_date_paid' WHERE p.post_type = 'shop_order' AND p.post_status IN ('wc-processing','wc-completed','wc-pending','wc-cancelled') AND p.post_date >= %s AND p.post_date_gmt >= %s AND NOT EXISTS (SELECT 1 FROM {$wpdb->postmeta} m WHERE m.post_id = p.ID AND m.meta_key = '_relvato_test') ORDER BY p.ID DESC LIMIT 2000";
+			$args = array( gmdate( 'Y-m-d H:i:s', $now - 8 * DAY_IN_SECONDS ), $from );
+		}
+		return (array) $wpdb->get_results( $wpdb->prepare( $sql, $args ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- prepared just here
+	}
+
+	/** Whether an order's paid date is set (HPOS: a GMT datetime; posts: a unix timestamp in _date_paid). Pure. */
+	public static function was_paid( $paid ): bool {
+		$p = trim( (string) $paid );
+		return '' !== $p && '0' !== $p && '0000-00-00 00:00:00' !== $p;
+	}
+
+	/** Gateways that take no payment through a provider (nothing to reconcile). */
+	const OFFLINE_GATEWAYS = array( 'cod', 'bacs', 'cheque', 'free_of_charge', 'other' );
+
+	/**
+	 * 1.80.3: where an order and its payment provider may disagree (pure). Checkout orders with a total, from a gateway
+	 * that takes payment online: marked paid (processing/completed) with no transaction ID while the same gateway recorded
+	 * one on at least 3 other orders — a gateway that never records IDs isn't a mismatch — and never marked paid (still
+	 * pending after 30 minutes, or cancelled with no paid date) though they carry one, where at least 3 (and twice as
+	 * many) of the gateway's other unpaid orders carry none. Up to 5 order IDs each.
+	 */
+	public static function payment_mismatches( array $rows, int $now ): array {
+		$by = array();
+		foreach ( $rows as $r ) {
+			$gw  = (string) ( $r['gw'] ?? '' );
+			$via = (string) ( $r['via'] ?? '' );
+			if ( '' === $gw || in_array( $gw, self::OFFLINE_GATEWAYS, true ) || (float) ( $r['total'] ?? 0 ) <= 0 || ! in_array( $via, array( '', 'checkout', 'store-api' ), true ) ) {
+				continue;
+			}
+			if ( ! isset( $by[ $gw ] ) ) {
+				$by[ $gw ] = array( 'with' => 0, 'without' => array(), 'pending' => array(), 'plain' => 0 );
+			}
+			$tx     = '' !== trim( (string) ( $r['tx'] ?? '' ) );
+			$status = (string) ( $r['status'] ?? '' );
+			if ( 'wc-processing' === $status || 'wc-completed' === $status ) {
+				if ( $tx ) {
+					++$by[ $gw ]['with'];
+				} else {
+					$by[ $gw ]['without'][] = (int) $r['id'];
+				}
+			} elseif ( ( 'wc-pending' === $status && strtotime( (string) $r['created'] . ' UTC' ) < $now - 1800 ) || ( 'wc-cancelled' === $status && ! self::was_paid( $r['paid'] ?? null ) ) ) {
+				// Never marked paid: still pending after 30 minutes, or cancelled unpaid (WooCommerce cancels an unpaid
+				// checkout order after its hold-stock time — where the classic "charged, but WooCommerce never heard" ends).
+				if ( $tx ) {
+					$by[ $gw ]['pending'][] = (int) $r['id'];
+				} else {
+					++$by[ $gw ]['plain'];
+				}
+			}
+		}
+		$out = array( 'checked' => count( $rows ), 'paid_without_transaction' => array(), 'unpaid_with_transaction' => array() );
+		foreach ( $by as $gw => $g ) {
+			if ( $g['with'] >= 3 && $g['without'] ) {
+				$out['paid_without_transaction'][] = array( 'gateway' => (string) $gw, 'with' => $g['with'], 'count' => count( $g['without'] ), 'orders' => array_slice( $g['without'], 0, 5 ) );
+			}
+			// Only where this gateway's other unpaid orders usually carry no ID: one that writes its ID when payment starts
+			// would otherwise flag every customer who left at the payment step.
+			if ( $g['pending'] && $g['plain'] >= 3 && $g['plain'] >= 2 * count( $g['pending'] ) ) {
+				$out['unpaid_with_transaction'][] = array( 'gateway' => (string) $gw, 'count' => count( $g['pending'] ), 'orders' => array_slice( $g['pending'], 0, 5 ) );
+			}
+		}
+		return $out;
 	}
 
 	/* ============================ Activity log (1.41.0) ============================ */
@@ -4328,6 +4425,27 @@ final class Relvato_Plugin {
 		// alive and an old pending action is orphaned — not a dead queue. Excludes the zero-date default.
 		$last_activity     = $wpdb->get_var( $wpdb->prepare( "SELECT MAX(last_attempt_gmt) FROM %i WHERE last_attempt_gmt > '1971-01-01 00:00:00'", $table ) );
 		$last_activity_age = $last_activity ? max( 0, $now - strtotime( $last_activity . ' UTC' ) ) : null;
+		// 1.80.3: actions that failed in the last day — a job that keeps failing while the queue keeps moving — and the hooks
+		// that fail most; and WooCommerce's webhook deliveries on their own (they go through this queue): waiting, past due,
+		// failed. Counts and hook names only, never an action's arguments.
+		$day    = gmdate( 'Y-m-d H:i:s', $now - DAY_IN_SECONDS );
+		$hour   = gmdate( 'Y-m-d H:i:s', $now - 3600 );
+		$failed = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE status = 'failed' AND last_attempt_gmt > %s", $table, $day ) );
+		$hooks  = array();
+		if ( $failed > 0 ) {
+			foreach ( (array) $wpdb->get_results( $wpdb->prepare( "SELECT hook, COUNT(*) AS n FROM %i WHERE status = 'failed' AND last_attempt_gmt > %s GROUP BY hook ORDER BY n DESC, hook ASC LIMIT 5", $table, $day ), ARRAY_A ) as $r ) {
+				$hooks[] = array( 'hook' => substr( (string) $r['hook'], 0, 100 ), 'count' => (int) $r['n'] );
+			}
+		}
+		$webhooks = null;
+		if ( class_exists( 'WooCommerce' ) ) {
+			$hook     = 'woocommerce_deliver_webhook_async';
+			$webhooks = array(
+				'pending'    => (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE hook = %s AND status = 'pending'", $table, $hook ) ),
+				'past_due'   => (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE hook = %s AND status = 'pending' AND scheduled_date_gmt < %s", $table, $hook, $hour ) ),
+				'failed_24h' => (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE hook = %s AND status = 'failed' AND last_attempt_gmt > %s", $table, $hook, $day ) ),
+			);
+		}
 		return new WP_REST_Response( array(
 			'available'              => true,
 			'pending'                => $pending,
@@ -4335,6 +4453,9 @@ final class Relvato_Plugin {
 			'in_progress_stuck'      => $stuck,
 			'past_due'               => $past_due,
 			'last_activity_age_sec'  => is_null( $last_activity_age ) ? null : (int) $last_activity_age,
+			'failed_24h'             => $failed,
+			'failed_hooks'           => $hooks,
+			'webhook_deliveries'     => $webhooks,
 		), 200 );
 	}
 
@@ -5556,14 +5677,78 @@ final class Relvato_Plugin {
 			return new WP_REST_Response( array( 'error' => 'not found' ), 200 );
 		}
 		$dispatched = (string) $order->get_meta( '_relvato_email_dispatched' );
-		return new WP_REST_Response( array(
+		$out        = array(
 			'order_id'      => $order_id,
 			'order_status'  => $order->get_status(),
 			'dispatched'    => '' !== $dispatched,
 			'dispatched_at' => '' !== $dispatched ? $dispatched : null,
 			'recipient'     => (string) $order->get_meta( '_relvato_email_recipient' ),
 			'email_id'      => (string) $order->get_meta( '_relvato_email_id' ),
-		), 200 );
+			// 1.80.3: the order a checkout monitor read off the thank-you page may not be its own (a sequential-numbers
+			// plugin shows a number, not the ID): it judges nothing unless this says so.
+			'test_order'    => $this->is_test_order( $order ),
+		);
+		// 1.80.3: what a checkout monitor asks after placing its test order (any `since`): how many test orders were created
+		// from 20 seconds before this one — one checkout makes one order, sub-orders a marketplace splits off aside; a retry's
+		// earlier order is older than that — and the background jobs that name this order. Timed by the order's own creation,
+		// never the caller's clock.
+		if ( (int) $request->get_param( 'since' ) > 0 && $out['test_order'] ) {
+			$created                  = $order->get_date_created() ? $order->get_date_created()->getTimestamp() : time();
+			$out['test_orders_since'] = $this->test_orders_since( $created - 20 );
+			$out['jobs']              = $this->order_jobs( $order_id, $created );
+		}
+		return new WP_REST_Response( $out, 200 );
+	}
+
+	/** 1.80.3: the REGEXP (MySQL and MariaDB alike) for Action Scheduler arguments that name `order_id`. Pure. */
+	public static function order_args_pattern( int $order_id ): string {
+		return '^\[[[:space:]]*"?' . $order_id . '([^0-9]|$)|"(order_id|orderId|order|arg|id)"[[:space:]]*:[[:space:]]*"?' . $order_id . '([^0-9]|$)';
+	}
+
+	/** Whether WooCommerce's order tables (HPOS) are the authoritative store — never whether wc_orders merely exists. */
+	private function orders_in_hpos(): bool {
+		return class_exists( '\Automattic\WooCommerce\Utilities\OrderUtil' ) && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+	}
+
+	/** 1.80.3: Relvato test orders created since `since` (unix), top-level only: a marketplace's per-vendor sub-orders aside. */
+	private function test_orders_since( int $since ): int {
+		global $wpdb;
+		$from = gmdate( 'Y-m-d H:i:s', $since );
+		if ( $this->orders_in_hpos() ) {
+			return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->prefix}wc_orders o WHERE o.type = 'shop_order' AND o.parent_order_id = 0 AND o.date_created_gmt >= %s AND EXISTS (SELECT 1 FROM {$wpdb->prefix}wc_orders_meta m WHERE m.order_id = o.id AND m.meta_key = '_relvato_test' AND m.meta_value = '1')", $from ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- a count by creation time and meta
+		}
+		// post_date_gmt has no index: a post_date bound a day wider keeps it on (post_type, post_status, post_date).
+		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->posts} p WHERE p.post_type = 'shop_order' AND p.post_parent = 0 AND p.post_date >= %s AND p.post_date_gmt >= %s AND EXISTS (SELECT 1 FROM {$wpdb->postmeta} m WHERE m.post_id = p.ID AND m.meta_key = '_relvato_test' AND m.meta_value = '1')", gmdate( 'Y-m-d H:i:s', $since - DAY_IN_SECONDS ), $from ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- a count by creation time and meta
+	}
+
+	/**
+	 * 1.80.3: Action Scheduler jobs that name `order_id` in their arguments (an order email, a webhook delivery, a sync),
+	 * scheduled since the order was placed: how many finished, are waiting, or failed, and the hooks that failed. Null
+	 * without Action Scheduler. Counts and hook names only.
+	 */
+	private function order_jobs( int $order_id, int $since ): ?array {
+		global $wpdb;
+		$table = $wpdb->prefix . 'actionscheduler_actions';
+		if ( ! $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) ) ) {
+			return null;
+		}
+		$out  = array( 'complete' => 0, 'pending' => 0, 'failed' => 0, 'failed_hooks' => array() );
+		// Where the order ID is the first argument ([1042], ["1042", …]) or under a key that names an order ({"order_id":1042},
+		// WooCommerce's webhook deliveries {"arg":1042}) — not any number that happens to match (a product, a quantity).
+		$re   = self::order_args_pattern( $order_id );
+		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT status, hook, COUNT(*) AS n FROM %i WHERE scheduled_date_gmt >= %s AND args REGEXP %s GROUP BY status, hook ORDER BY hook", $table, gmdate( 'Y-m-d H:i:s', $since - 60 ), $re ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- the queue's own table
+		foreach ( (array) $rows as $r ) {
+			$n = (int) $r['n'];
+			if ( 'complete' === $r['status'] ) {
+				$out['complete'] += $n;
+			} elseif ( 'pending' === $r['status'] || 'in-progress' === $r['status'] ) {
+				$out['pending'] += $n;
+			} elseif ( 'failed' === $r['status'] ) {
+				$out['failed']        += $n;
+				$out['failed_hooks'][] = array( 'hook' => substr( (string) $r['hook'], 0, 100 ), 'count' => $n );
+			}
+		}
+		return $out;
 	}
 
 	/**
@@ -7089,6 +7274,12 @@ final class Relvato_Plugin {
 		$fail = static function ( array $res ): string {
 			return (string) ( $res['error'] ?? __( 'WordPress refused the change.', 'relvato' ) );
 		};
+		// 1.80.3: a rollback whose database changed since the page loaded (the update's migration ran in between): report
+		// nothing — an undo reported as failed would become "revert failed" and hide the plan — and show the plan instead.
+		$blocked = $this->schema_blocks_rollback( $s['action'] ?? null );
+		if ( null !== $blocked ) {
+			return array( false, $blocked );
+		}
 		if ( 'signout' === $kind ) {
 			$res = $this->sign_out_everyone( (array) ( $choices['revoke'] ?? array() ), ! empty( $choices['everyone'] ) );
 			$ok  = empty( $res['error'] );
@@ -7228,11 +7419,19 @@ final class Relvato_Plugin {
 					. ( $signout ? $this->signout_choices() : '' )
 					. '<button type="submit" class="rv-btn rv-btn-sm rv-btn-primary" data-pending="' . esc_attr__( 'Applying&hellip;', 'relvato' ) . '">' . esc_html( $label ) . '</button></form>'
 				: '<span class="rv-small">' . ( $signout ? esc_html__( 'An administrator who can edit users can apply this.', 'relvato' ) : esc_html__( 'An administrator who can manage plugins can apply this.', 'relvato' ) ) . '</span>';
+			// 1.80.3: a rollback onto a database the update changed: the plan, never the button (rollback_refusal holds too).
+			$plan = 'rollback_plugin' === $type ? $this->rollback_plan( (array) $s['action'] ) : null;
+			if ( $plan ) {
+				$s['title']      = $plan['title'];
+				$s['reversible'] = '';
+				$button          = '';
+			}
 			$out .= '<div class="rv-sg rv-sg-' . esc_attr( $kind ) . ( $id === $focus ? ' rv-sg-focus' : '' ) . '" id="' . esc_attr( 'rv-sg-' . substr( md5( $id ), 0, 10 ) ) . '">'
 				. '<div class="rv-sg-tx"><b>' . esc_html( (string) ( $s['title'] ?? '' ) ) . '</b>'
 				. ( ! empty( $s['monitor'] ) ? ' <span class="rv-small">&middot; ' . esc_html( (string) $s['monitor'] ) . '</span>' : '' )
 				. '<span class="rv-small">' . esc_html( (string) ( $s['detail'] ?? '' ) ) . '</span>'
 				. ( '' !== $items ? '<ul class="rv-sg-items">' . $items . '</ul>' : '' )
+				. ( $plan ? $plan['html'] : '' )
 				. '<span class="rv-small rv-muted">' . esc_html( (string) ( $s['reversible'] ?? '' ) ) . '</span>'
 				. ( ! empty( $s['runUrl'] ) ? '<a class="rv-small" href="' . esc_url( (string) $s['runUrl'] ) . '" target="_blank" rel="noopener">' . esc_html__( 'View the run', 'relvato' ) . '&nbsp;&#8599;</a>' : '' )
 				. '</div>' . $button . '</div>';
@@ -10510,7 +10709,7 @@ final class Relvato_Plugin {
 	 * Why a rollback of `slug` from `from` to `to` must not happen — or null when it may. Pure checks on
 	 * what's installed, before anything is downloaded. Each refusal says what to do instead.
 	 */
-	public static function rollback_refusal( $slug, $from, $to, $installed, $self_slug, $wc_db_version ) {
+	public static function rollback_refusal( $slug, $from, $to, $installed, $self_slug, $wc_db_version, $schema_change = null ) {
 		if ( ! self::valid_plugin_slug( $slug ) || ! self::valid_plugin_version( $from ) || ! self::valid_plugin_version( $to ) ) {
 			return 'not a valid plugin or version';
 		}
@@ -10529,6 +10728,11 @@ final class Relvato_Plugin {
 		// WooCommerce migrates its database on update and doesn't support running older code on it.
 		if ( 'woocommerce' === $slug && $wc_db_version && version_compare( $wc_db_version, $to, '>' ) ) {
 			return "WooCommerce already upgraded its database to {$wc_db_version}, and running {$to} on it isn't supported. Restore your host's backup from before the update instead";
+		}
+		// 1.80.3: any plugin whose update changed the database since (schema_change_since): older code on the newer
+		// database may not work, and restoring a database backup would lose what arrived since. A plan, not a rollback.
+		if ( is_array( $schema_change ) && $schema_change ) {
+			return "The site's database changed since {$installed['name']} was updated to {$from} (" . self::schema_change_summary( $schema_change ) . "), so Relvato won't put {$to} back: older code may not work on the newer database, and restoring a database backup would lose what arrived since. Keep {$from} and see the plan in WordPress → Relvato";
 		}
 		return null;
 	}
@@ -10556,6 +10760,363 @@ final class Relvato_Plugin {
 		return null;
 	}
 
+	/** Plugins whose tables don't start with their folder name (WooCommerce's wc_… and the Action Scheduler it ships). */
+	const SCHEMA_TABLE_PREFIXES = array( 'woocommerce' => array( 'wc_', 'woocommerce_', 'actionscheduler_' ) );
+
+	/** Core's own tables, on any site of a network: a WordPress update changes their layout, never a plugin update. */
+	const SCHEMA_CORE_TABLES = 'posts|postmeta|comments|commentmeta|terms|termmeta|term_taxonomy|term_relationships|options|links|users|usermeta|blogs|blogmeta|site|sitemeta|signups|registration_log';
+
+	/**
+	 * The database's layout (1.80.3): each of the site's tables except core's own, as a short hash of its columns (name,
+	 * type, null-ability), and the options named as a database or schema version (gf_db_version, woocommerce_db_version…).
+	 * Not plain `*_version` options: many plugins rewrite those on every update, which would make every update look like
+	 * a migration. Table and option names and version numbers only, never a row. Read once per request.
+	 */
+	private function schema_snapshot(): array {
+		if ( null !== $this->schema_now ) {
+			return $this->schema_now;
+		}
+		global $wpdb;
+		$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT TABLE_NAME AS t, COLUMN_NAME AS c, COLUMN_TYPE AS y, IS_NULLABLE AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE %s ORDER BY TABLE_NAME, ORDINAL_POSITION', $wpdb->esc_like( $wpdb->base_prefix ) . '%' ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- the layout itself, read when a plugin updates
+		$core = '/^' . preg_quote( $wpdb->base_prefix, '/' ) . '(\d+_)?(' . self::SCHEMA_CORE_TABLES . ')$/';
+		$cols = array();
+		foreach ( (array) $rows as $r ) {
+			$t = (string) $r['t'];
+			if ( ! preg_match( $core, $t ) ) {
+				$cols[ $t ] = ( $cols[ $t ] ?? '' ) . $r['c'] . ' ' . $r['y'] . ' ' . $r['n'] . ';';
+			}
+		}
+		// Past 3000 tables (a large network) no layout is kept — an empty layout makes no claim either way — rather than a
+		// slice whose edge moves as tables are added and reads as tables removed.
+		$tables = array();
+		if ( count( $cols ) <= 3000 ) {
+			foreach ( $cols as $t => $sig ) {
+				$tables[ substr( $t, strlen( $wpdb->base_prefix ) ) ] = substr( md5( $sig ), 0, 12 );
+			}
+		}
+		$options = array();
+		$found   = $wpdb->get_results( "SELECT option_name AS n, option_value AS v FROM {$wpdb->options} WHERE option_name REGEXP '(^|_)(db|database|schema)_?ver(sion)?$' AND option_name NOT IN ('db_version', 'initial_db_version') LIMIT 200", ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- options by the shape of their name, which get_option can't ask
+		foreach ( (array) $found as $o ) {
+			$options[ (string) $o['n'] ] = substr( (string) $o['v'], 0, 40 );
+		}
+		ksort( $options );
+		$this->schema_now = array( 'tables' => $tables, 'options' => $options );
+		return $this->schema_now;
+	}
+
+	/**
+	 * Keep the layout before a plugin update (`$file` updated from `$from`) — or, with no file, a boundary — in the site's
+	 * options (not autoloaded): the last 8, for at most 60 days, since an Undo is for an update that just broke something.
+	 * A bulk update takes one layout, before its first plugin. Relvato's own rollback takes none.
+	 */
+	private function keep_schema_snapshot( $file, string $from ): void {
+		$slug = null === $file ? null : dirname( (string) $file );
+		if ( $this->rolling_back || ( null !== $file && ( '.' === $slug || $this->is_self_plugin( (string) $file ) || ! self::valid_plugin_version( $from ) ) ) ) {
+			return;
+		}
+		$snaps = get_option( 'relvato_schema_snaps', array() );
+		$snaps = is_array( $snaps ) ? array_values( $snaps ) : array();
+		if ( null === $this->schema_taken ) {
+			$cut   = time() - 60 * DAY_IN_SECONDS;
+			$snaps = array_slice( array_values( array_filter( $snaps, static function ( $x ) use ( $cut ) {
+				return is_array( $x ) && (int) ( $x['at'] ?? 0 ) > $cut;
+			} ) ), -7 );
+			$snaps[]            = array( 'at' => time(), 'plugins' => array(), 'layout' => $this->schema_snapshot() );
+			$this->schema_taken = count( $snaps ) - 1;
+		}
+		if ( null !== $slug && isset( $snaps[ $this->schema_taken ] ) ) {
+			$snaps[ $this->schema_taken ]['plugins'][ $slug ] = $from;
+		}
+		update_option( 'relvato_schema_snaps', $snaps, false );
+	}
+
+	/**
+	 * activate_plugin, before the plugin runs its activation: a boundary, so the tables a newly activated plugin creates
+	 * aren't put down to an earlier update. Not for a plugin with a kept layout of its own: WordPress re-activates a plugin
+	 * after updating it, and its migration belongs to that update. Nothing to tell apart without a kept layout.
+	 */
+	public function note_schema_boundary( $plugin ): void {
+		$snaps = get_option( 'relvato_schema_snaps', array() );
+		if ( ! is_array( $snaps ) || ! $snaps || $this->is_self_plugin( (string) $plugin ) ) {
+			return;
+		}
+		$slug = dirname( (string) $plugin );
+		foreach ( $snaps as $x ) {
+			if ( is_array( $x ) && isset( $x['plugins'][ $slug ] ) ) {
+				return;
+			}
+		}
+		$this->keep_schema_snapshot( null, '' );
+	}
+
+	/** A boundary whatever the plugin (an uninstall, a new network site): what follows is never an earlier update's. */
+	public function note_schema_cut(): void {
+		$snaps = get_option( 'relvato_schema_snaps', array() );
+		if ( is_array( $snaps ) && $snaps ) {
+			$this->keep_schema_snapshot( null, '' );
+		}
+	}
+
+	/** The folder names of every installed plugin, active or not (whose tables a change may belong to). */
+	private function schema_installed_slugs(): array {
+		if ( ! function_exists( 'get_plugins' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		}
+		$out = array();
+		foreach ( array_keys( (array) get_plugins() ) as $file ) {
+			$slug = dirname( (string) $file );
+			if ( '.' !== $slug ) {
+				$out[ $slug ] = true;
+			}
+		}
+		return array_keys( $out );
+	}
+
+	/**
+	 * What changed in the database since `slug` was updated from `before` (1.80.3): its layout before that update against
+	 * the next kept layout (a later update's or activation's change isn't this one's), or against the database now. Null
+	 * when nothing changed that this can see, or when no layout was kept (an update before 1.80.3) — both mean the Undo
+	 * stays as it was, with no claim either way: a migration that only rewrites data changes no layout.
+	 */
+	private function schema_change_since( string $slug, string $before ): ?array {
+		$snaps = get_option( 'relvato_schema_snaps', array() );
+		$snaps = is_array( $snaps ) ? array_values( $snaps ) : array();
+		for ( $i = count( $snaps ) - 1; $i >= 0; $i-- ) {
+			if ( ! is_array( $snaps[ $i ] ) || ( $snaps[ $i ]['plugins'][ $slug ] ?? null ) !== $before ) {
+				continue;
+			}
+			$next = isset( $snaps[ $i + 1 ]['layout'] ) && is_array( $snaps[ $i + 1 ]['layout'] ) ? $snaps[ $i + 1 ]['layout'] : $this->schema_snapshot();
+			$diff = self::schema_diff( (array) ( $snaps[ $i ]['layout'] ?? array() ), $next );
+			// A change goes to the plugin it looks most like among every installed one (and the ones updated together): a
+			// table another plugin creates on first use is that plugin's. A name like nobody's stays — the doubt counts
+			// against the rollback.
+			$others = array_values( array_diff( array_unique( array_merge( array_map( 'strval', array_keys( (array) ( $snaps[ $i ]['plugins'] ?? array() ) ) ), $diff ? $this->schema_installed_slugs() : array() ) ), array( $slug ) ) );
+			$diff   = $diff && $others ? self::schema_diff_for( $slug, $others, $diff ) : $diff;
+			return $diff ? array_merge( $diff, array( 'since' => (int) ( $snaps[ $i ]['at'] ?? 0 ) ) ) : null;
+		}
+		return null;
+	}
+
+	/**
+	 * Two layouts compared (1.80.3): tables added, changed or removed, and database-version options set, changed or
+	 * removed. Null when nothing differs — or when either layout holds no tables (the database's layout couldn't be read,
+	 * or the site has too many), since nothing can be said. Pure.
+	 */
+	public static function schema_diff( array $before, array $after ): ?array {
+		$tb = (array) ( $before['tables'] ?? array() );
+		$ta = (array) ( $after['tables'] ?? array() );
+		if ( ! $tb || ! $ta ) {
+			return null; // either read came back empty (an error, no access, too many tables): nothing can be said
+		}
+		$altered = array();
+		foreach ( array_intersect_key( $ta, $tb ) as $t => $h ) {
+			if ( (string) $tb[ $t ] !== (string) $h ) {
+				$altered[] = (string) $t;
+			}
+		}
+		$ob      = (array) ( $before['options'] ?? array() );
+		$oa      = (array) ( $after['options'] ?? array() );
+		$options = array();
+		foreach ( array_unique( array_merge( array_keys( $ob ), array_keys( $oa ) ) ) as $n ) {
+			$was = array_key_exists( $n, $ob ) ? (string) $ob[ $n ] : null;
+			$now = array_key_exists( $n, $oa ) ? (string) $oa[ $n ] : null;
+			if ( $was !== $now ) {
+				$options[] = array( 'name' => (string) $n, 'from' => $was, 'to' => $now );
+			}
+		}
+		$c = array(
+			'added'   => array_map( 'strval', array_keys( array_diff_key( $ta, $tb ) ) ),
+			'altered' => $altered,
+			'removed' => array_map( 'strval', array_keys( array_diff_key( $tb, $ta ) ) ),
+			'options' => $options,
+		);
+		return $c['added'] || $c['altered'] || $c['removed'] || $c['options'] ? $c : null;
+	}
+
+	/**
+	 * How much a table or option name (prefix stripped) looks like `slug`'s own: 2 when it starts with the whole slug
+	 * ("forms" → forms_entries), 1 with its first distinctive word ("wpforms-lite" → wpforms_…), else 0. Generic words
+	 * never decide. Pure.
+	 */
+	public static function schema_name_match( string $slug, string $name ): int {
+		$slug = strtolower( $slug );
+		$name = (string) preg_replace( '/^\d+_/', '', strtolower( $name ) ); // a network site's tables: "7_wpforms_entries"
+		foreach ( self::SCHEMA_TABLE_PREFIXES[ $slug ] ?? array() as $p ) {
+			if ( 0 === strpos( $name, $p ) ) {
+				return 2;
+			}
+		}
+		if ( 0 === strpos( $name, str_replace( '-', '_', $slug ) ) ) {
+			return 2;
+		}
+		foreach ( (array) preg_split( '/[-_]/', $slug ) as $w ) {
+			if ( strlen( (string) $w ) >= 3 && ! in_array( $w, array( 'woocommerce', 'wordpress', 'lite', 'pro', 'premium', 'plugin', 'for', 'the', 'and' ), true ) ) {
+				return 0 === strpos( $name, (string) $w ) ? 1 : 0;
+			}
+		}
+		return 0;
+	}
+
+	/**
+	 * A shared layout's change, for `slug`: each name goes to the plugin(s) it looks most like among those updated together
+	 * (`others`), and a name like none of them goes to all — so the doubt counts against each rollback. Pure.
+	 */
+	public static function schema_diff_for( string $slug, array $others, array $c ): ?array {
+		$mine = static function ( string $name ) use ( $slug, $others ): bool {
+			$me   = self::schema_name_match( $slug, $name );
+			$best = $me;
+			foreach ( $others as $o ) {
+				$best = max( $best, self::schema_name_match( (string) $o, $name ) );
+			}
+			return 0 === $best || $me === $best;
+		};
+		$out = array();
+		foreach ( array( 'added', 'altered', 'removed' ) as $k ) {
+			$out[ $k ] = array_values( array_filter( (array) ( $c[ $k ] ?? array() ), $mine ) );
+		}
+		$out['options'] = array_values( array_filter( (array) ( $c['options'] ?? array() ), static function ( $o ) use ( $mine ) {
+			return $mine( (string) $o['name'] );
+		} ) );
+		return $out['added'] || $out['altered'] || $out['removed'] || $out['options'] ? $out : null;
+	}
+
+	/** A schema_diff in a line: "new tables: a, b; wpforms_db_version 1.7 → 1.8". Pure. */
+	public static function schema_change_summary( array $c ): string {
+		$list  = static function ( array $names ): string {
+			$more = count( $names ) - 4;
+			/* translators: %d: how many more tables. */
+			return implode( ', ', array_slice( $names, 0, 4 ) ) . ( $more > 0 ? ' ' . sprintf( __( 'and %d more', 'relvato' ), $more ) : '' );
+		};
+		$parts = array();
+		if ( ! empty( $c['added'] ) ) {
+			/* translators: %s: table names. */
+			$parts[] = sprintf( __( 'new tables: %s', 'relvato' ), $list( (array) $c['added'] ) );
+		}
+		if ( ! empty( $c['altered'] ) ) {
+			/* translators: %s: table names. */
+			$parts[] = sprintf( __( 'changed tables: %s', 'relvato' ), $list( (array) $c['altered'] ) );
+		}
+		if ( ! empty( $c['removed'] ) ) {
+			/* translators: %s: table names. */
+			$parts[] = sprintf( __( 'removed tables: %s', 'relvato' ), $list( (array) $c['removed'] ) );
+		}
+		foreach ( array_slice( (array) ( $c['options'] ?? array() ), 0, 3 ) as $o ) {
+			$parts[] = null === $o['from'] ? $o['name'] . ' → ' . $o['to'] : ( null === $o['to'] ? $o['name'] . ' ✕' : $o['name'] . ' ' . $o['from'] . ' → ' . $o['to'] );
+		}
+		return implode( '; ', $parts );
+	}
+
+	/** 1.80.3: why a rollback must wait for its plan (the database changed since that update), or null when it may go ahead. */
+	private function schema_blocks_rollback( $action ): ?string {
+		if ( ! is_array( $action ) || 'rollback_plugin' !== (string) ( $action['type'] ?? '' ) ) {
+			return null;
+		}
+		$slug = (string) ( $action['slug'] ?? '' );
+		$to   = (string) ( $action['to'] ?? '' );
+		if ( ! self::valid_plugin_slug( $slug ) || ! self::valid_plugin_version( $to ) || ! $this->schema_change_since( $slug, $to ) ) {
+			return null;
+		}
+		return __( 'The database changed since that update, so Relvato won\'t put the older version back. Its plan is on this page instead.', 'relvato' );
+	}
+
+	/** 1.80.3: what arrived since `ts` that restoring a database backup would lose, as far as the plugin can count. */
+	private function records_since( int $ts ): array {
+		global $wpdb;
+		$orders = null;
+		if ( function_exists( 'wc_get_orders' ) ) {
+			// HPOS or posts, whichever the store uses; Relvato's own test orders aside.
+			$ids    = wc_get_orders( array( 'date_created' => '>' . $ts, 'return' => 'ids', 'limit' => 1000, 'meta_query' => array( array( 'key' => '_relvato_test', 'compare' => 'NOT EXISTS' ) ) ) ); // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- a bounded count
+			$orders = is_array( $ids ) ? count( $ids ) : null;
+		}
+		$accounts = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->users} WHERE user_registered > %s", gmdate( 'Y-m-d H:i:s', $ts ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- a count by registration time
+		return array( 'orders' => $orders, 'accounts' => $accounts );
+	}
+
+	/**
+	 * 1.80.3: the plan shown instead of an Undo that would put an older plugin back on a database its update changed —
+	 * what changed, what arrived since that a database restore would lose, and the ways forward. Null when nothing changed
+	 * that this can see, or no layout was kept: the Undo stays as it was. Escaped HTML.
+	 */
+	private function rollback_plan( array $action ): ?array {
+		$slug = (string) ( $action['slug'] ?? '' );
+		$from = (string) ( $action['from'] ?? '' );
+		$to   = (string) ( $action['to'] ?? '' );
+		if ( ! self::valid_plugin_slug( $slug ) || ! self::valid_plugin_version( $to ) ) {
+			return null;
+		}
+		$c = $this->schema_change_since( $slug, $to );
+		if ( ! $c ) {
+			return null;
+		}
+		$inst  = $this->installed_plugin( $slug );
+		$name  = $inst ? (string) $inst['name'] : $slug;
+		$got   = $this->records_since( (int) $c['since'] );
+		$when  = wp_date( (string) get_option( 'date_format' ) . ' ' . (string) get_option( 'time_format' ), (int) $c['since'] );
+		$since = array();
+		if ( null !== $got['orders'] ) {
+			/* translators: %d: number of WooCommerce orders. */
+			$since[] = sprintf( _n( '%d order', '%d orders', (int) $got['orders'], 'relvato' ), (int) $got['orders'] );
+		}
+		/* translators: %d: number of new user accounts. */
+		$since[] = sprintf( _n( '%d new account', '%d new accounts', (int) $got['accounts'], 'relvato' ), (int) $got['accounts'] );
+		$this->queue_schema_report( $slug, $from, $to, $c, $got );
+		$steps = array(
+			/* translators: 1: plugin name, 2: the version it runs now. */
+			sprintf( __( 'Keep %1$s %2$s and fix forward: ask its author about the problem, or install their next release. Relvato re-runs your monitors when it updates.', 'relvato' ), $name, $from ),
+			/* translators: %s: date and time of the update. */
+			sprintf( __( 'If you have to go back, restore your host\'s backup from before %s to a staging copy first, then bring over the orders, entries and accounts created since. Restoring it over the live site would lose them.', 'relvato' ), $when ),
+			/* translators: 1: plugin name, 2: the older version. */
+			sprintf( __( 'Put %2$s back only if %1$s says its older version works with the upgraded database.', 'relvato' ), $name, $to ),
+		);
+		$li = '';
+		foreach ( $steps as $step ) {
+			$li .= '<li>' . esc_html( $step ) . '</li>';
+		}
+		return array(
+			/* translators: 1: plugin name, 2: the older version. */
+			'title' => sprintf( __( 'Don\'t put %1$s %2$s back with an Undo: the database changed since its update', 'relvato' ), $name, $to ),
+			'html'  => '<span class="rv-small"><b>' . esc_html__( 'What changed since the update:', 'relvato' ) . '</b> ' . esc_html( self::schema_change_summary( $c ) ) . '</span>'
+				/* translators: 1: date and time of the update, 2: what arrived, e.g. "12 orders, 3 new accounts". */
+				. '<span class="rv-small">' . esc_html( sprintf( __( 'Since %1$s: %2$s. Relvato can\'t count form entries or other plugins\' records, so check those too.', 'relvato' ), $when, implode( ', ', $since ) ) ) . '</span>'
+				. '<ul class="rv-sg-items">' . $li . '</ul>',
+		);
+	}
+
+	/** 1.80.3: tell Relvato once — in the background, not while the page renders — that this Undo became a plan. Counts only. */
+	private function queue_schema_report( string $slug, string $from, string $to, array $c, array $got ): void {
+		$key  = $slug . '@' . $to . '@' . (int) $c['since'];
+		$done = get_option( 'relvato_schema_reported', array() );
+		$done = is_array( $done ) ? $done : array();
+		if ( in_array( $key, $done, true ) || ! $this->is_configured() ) {
+			return;
+		}
+		$done[] = $key;
+		update_option( 'relvato_schema_reported', array_slice( $done, -20 ), false );
+		wp_schedule_single_event(
+			time(),
+			'relvato_report_schema',
+			array(
+				array(
+					'slug'     => $slug,
+					'from'     => $from,
+					'to'       => $to,
+					'since'    => (int) $c['since'],
+					'tables'   => count( $c['added'] ) + count( $c['altered'] ) + count( $c['removed'] ),
+					'options'  => count( $c['options'] ),
+					'orders'   => $got['orders'],
+					'accounts' => (int) $got['accounts'],
+				),
+			)
+		);
+	}
+
+	/** relvato_report_schema (cron): the report itself, signed like every plugin action. */
+	public function report_schema_change( $schema ): void {
+		if ( is_array( $schema ) ) {
+			$this->report_applied( 'schema_change', array( 'schema' => $schema ) );
+		}
+	}
+
 	/**
 	 * Roll a wordpress.org plugin back to an older version and hold the version it replaced.
 	 * The package URL is built here from a validated slug + version — never taken from the request — and
@@ -10567,7 +11128,7 @@ final class Relvato_Plugin {
 		$from = is_array( $action ) ? (string) ( $action['from'] ?? '' ) : '';
 		$to   = is_array( $action ) ? (string) ( $action['to'] ?? '' ) : '';
 		$inst = self::valid_plugin_slug( $slug ) ? $this->installed_plugin( $slug ) : null;
-		$why  = self::rollback_refusal( $slug, $from, $to, $inst, dirname( plugin_basename( __FILE__ ) ), get_option( 'woocommerce_db_version' ) );
+		$why  = self::rollback_refusal( $slug, $from, $to, $inst, dirname( plugin_basename( __FILE__ ) ), get_option( 'woocommerce_db_version' ), $inst ? $this->schema_change_since( $slug, $to ) : null );
 		if ( $why ) {
 			return array( 'error' => $why );
 		}
@@ -10579,9 +11140,14 @@ final class Relvato_Plugin {
 		}
 		// A backup Relvato took before the update (any plugin wordpress.org can't give back) wins; otherwise
 		// reinstall wordpress.org's copy.
-		$done = $this->restore_plugin_backup( $slug, $from, $to, $inst );
-		if ( null === $done ) {
-			$done = $this->reinstall_plugin( $slug, $from, $to, $inst, 'earlier' );
+		$this->rolling_back = true; // this reinstall isn't an update: no layout is kept for it
+		try {
+			$done = $this->restore_plugin_backup( $slug, $from, $to, $inst );
+			if ( null === $done ) {
+				$done = $this->reinstall_plugin( $slug, $from, $to, $inst, 'earlier' );
+			}
+		} finally {
+			$this->rolling_back = false;
 		}
 		if ( isset( $done['error'] ) ) {
 			return $done;
@@ -10826,6 +11392,8 @@ final class Relvato_Plugin {
 				$ran[ $slug ] = array_slice( $list, -10 );
 				update_option( 'relvato_plugin_history', array_slice( $ran, -200, null, true ), false );
 			}
+			// 1.80.3: the database's layout before this update, so an Undo can tell whether the update changed it.
+			$this->keep_schema_snapshot( $file, (string) $meta['version'] );
 		}
 		// 1.76.0: only once the site is connected — a backup exists to roll back from Relvato, so none before then.
 		if ( $this->is_configured() && ! $this->is_self_plugin( $file ) && true !== $this->is_wporg_plugin( $file ) ) {
