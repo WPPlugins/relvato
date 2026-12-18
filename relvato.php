@@ -3,7 +3,7 @@
  * Plugin Name:       Relvato — Continuous Monitoring
  * Plugin URI:        https://www.relvato.com/platforms/wordpress
  * Description:       After every WordPress, plugin, theme or WooCommerce update, Relvato automatically re-tests key pages, checkout, forms, security and speed.
- * Version:           1.80.3
+ * Version:           1.80.4
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * WC requires at least: 8.0
@@ -24,7 +24,7 @@ if ( defined( 'RELVATO_VERSION' ) ) {
 	return; // 1.68.0: another copy of Relvato is already active (two copies in two plugin folders).
 }
 
-define( 'RELVATO_VERSION', '1.80.3' );
+define( 'RELVATO_VERSION', '1.80.4' );
 define( 'RELVATO_DEBOUNCE_SECONDS', 60 ); // Batch update storms into one dispatch.
 // Relvato app origin — used before the plugin is connected (the Connect link).
 // Once connected, the endpoint from the connect token is preferred. Overridable via a define.
@@ -6521,7 +6521,10 @@ final class Relvato_Plugin {
 			$public = ! empty( $meta['public'] );
 			$anyone = false;
 			try {
-				$anyone = true === $a->check_permissions( $a->normalize_input( null ) );
+				// Another plugin's permission check, asked with no input: some (WooCommerce 11.4's product-term abilities)
+				// read their input without checking it and raise a warning, which a site showing errors prints into this
+				// answer. The warning is theirs; the answer must stay JSON.
+				$anyone = true === @$a->check_permissions( $a->normalize_input( null ) ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
 			} catch ( \Throwable $e ) {
 				$anyone = false;
 			}

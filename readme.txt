@@ -6,7 +6,7 @@ Tested up to: 7.2
 Requires PHP: 7.4
 WC requires at least: 8.0
 WC tested up to: 11.3
-Stable tag: 1.80.3
+Stable tag: 1.80.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -118,6 +118,9 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 
 == Changelog ==
 
+= 1.80.4 (2026-12-18) =
+* Fixed: on a site with WooCommerce 11.4 or later that shows PHP warnings on its pages, the list of the site's AI abilities could come back unreadable, so the exposure scan couldn't say which abilities anyone may run. WooCommerce's new product-term abilities raise a warning when asked whether a visitor may use them; Relvato still asks, and the warning no longer reaches its answer.
+
 = 1.80.3 (2026-11-26) =
 * New: after a checkout monitor places a test order, it reads the order back: whether WooCommerce left it "pending payment" or failed, how many test orders that one checkout created (a marketplace's sub-orders aside), and the background jobs that name the order. Each is a warning, never a failed run, so no second order is placed to look again.
 * New: the WooCommerce health monitor compares orders with their payments as far as the orders themselves can tell: orders marked paid with no transaction ID through a gateway that records one on its other orders, and orders never marked paid (still "pending payment", or cancelled unpaid) that already carry one, where that gateway's other unpaid orders carry none, over the last 7 days. It never reads your payment provider's account.
@@ -142,9 +145,6 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 = 1.79.2 (2026-11-15) =
 * Fixed: an index.php in the uploads folder that only sends a "404 Not Found" or "403 Forbidden" status (as some security and cache plugins add, to hide a folder) is no longer counted as a PHP file by the exposure scan. A redirect or any other code still is.
 * Changed: the exposure scan names the PHP files it finds in the uploads folder (their paths inside uploads, at most 20), and says where uploads are served from so Relvato can tell whether the server refuses to run PHP there. Never their contents.
-
-= 1.79.1 (2026-11-13) =
-* Change: verified against WooCommerce 11.3. Relvato runs its plugin inside a real WordPress on every release, so this is a result rather than a claim.
 
 = Earlier versions =
 * The full history is at https://www.relvato.com/changelog
