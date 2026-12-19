@@ -3,11 +3,11 @@
  * Plugin Name:       Relvato — Continuous Monitoring
  * Plugin URI:        https://www.relvato.com/platforms/wordpress
  * Description:       After every WordPress, plugin, theme or WooCommerce update, Relvato automatically re-tests key pages, checkout, forms, security and speed.
- * Version:           1.80.4
+ * Version:           1.80.6
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * WC requires at least: 8.0
- * WC tested up to:   11.3
+ * WC tested up to:   11.4
  * Author:            Relvato
  * Author URI:        https://www.relvato.com
  * License:           GPL-2.0-or-later
@@ -24,7 +24,7 @@ if ( defined( 'RELVATO_VERSION' ) ) {
 	return; // 1.68.0: another copy of Relvato is already active (two copies in two plugin folders).
 }
 
-define( 'RELVATO_VERSION', '1.80.4' );
+define( 'RELVATO_VERSION', '1.80.6' );
 define( 'RELVATO_DEBOUNCE_SECONDS', 60 ); // Batch update storms into one dispatch.
 // Relvato app origin — used before the plugin is connected (the Connect link).
 // Once connected, the endpoint from the connect token is preferred. Overridable via a define.
@@ -9264,7 +9264,7 @@ final class Relvato_Plugin {
 				/* translators: %s: the connected accounts, e.g. "Google Search Console and Bing Webmaster Tools". */
 				$ok_tpl = __( '✓ %s connected.', 'relvato' );
 				$out   .= '<div class="rv-ob-card" data-rv-ob-search data-rv-ob-nonce="' . esc_attr( (string) ( $ctx['status_nonce'] ?? '' ) ) . '"><h4>' . esc_html__( 'Connect your search accounts', 'relvato' ) . '</h4>'
-					. '<p class="rv-sub">' . esc_html__( 'Relvato reads your daily clicks, impressions and indexed pages, so it can tell you the week search traffic drops — and what changed on the site just before.', 'relvato' ) . ' '
+					. '<p class="rv-sub">' . esc_html__( 'Relvato reads your daily clicks, impressions and the pages showing in search, so it can tell you the week search traffic drops — and what changed on the site just before.', 'relvato' ) . ' '
 					. esc_html__( 'Google Search and Bing need you to sign in once — that happens in Relvato, in a new tab. Everything else starts now either way.', 'relvato' ) . '</p>'
 					. '<p class="rv-ob-searchok" role="status" data-rv-ob-search-status data-tpl="' . esc_attr( $ok_tpl ) . '" data-and="' . esc_attr_x( 'and', 'joins two account names, e.g. Google and Bing', 'relvato' ) . '"' . ( $linked ? '' : ' hidden' ) . '>'
 					. ( $linked ? esc_html( sprintf( $ok_tpl, implode( ' ' . _x( 'and', 'joins two account names, e.g. Google and Bing', 'relvato' ) . ' ', $linked ) ) ) : '' ) . '</p>'

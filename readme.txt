@@ -5,8 +5,8 @@ Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
 WC requires at least: 8.0
-WC tested up to: 11.3
-Stable tag: 1.80.4
+WC tested up to: 11.4
+Stable tag: 1.80.6
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -118,6 +118,12 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 
 == Changelog ==
 
+= 1.80.6 (2026-12-20) =
+* Change: the onboarding’s Connect your search accounts card says Relvato reads the pages showing in search, not "indexed pages": Google’s numbers count the pages that got impressions, and only URL Inspection speaks for the index.
+
+= 1.80.5 (2026-12-19) =
+* Change: verified against WooCommerce 11.4. Relvato runs its plugin inside a real WordPress on every release, so this is a result rather than a claim.
+
 = 1.80.4 (2026-12-18) =
 * Fixed: on a site with WooCommerce 11.4 or later that shows PHP warnings on its pages, the list of the site's AI abilities could come back unreadable, so the exposure scan couldn't say which abilities anyone may run. WooCommerce's new product-term abilities raise a warning when asked whether a visitor may use them; Relvato still asks, and the warning no longer reaches its answer.
 
@@ -141,10 +147,6 @@ This plugin connects your site to Relvato, a website monitoring service run by R
 
 = 1.79.3 (2026-11-16) =
 * Changed: wp-content/secrets.php, the Secrets API drop-in WordPress 7.2 adds (hosts use it to keep the encryption key in their own key manager), is treated like WordPress's other drop-ins, so code it hooks in is no longer reported as unexpected.
-
-= 1.79.2 (2026-11-15) =
-* Fixed: an index.php in the uploads folder that only sends a "404 Not Found" or "403 Forbidden" status (as some security and cache plugins add, to hide a folder) is no longer counted as a PHP file by the exposure scan. A redirect or any other code still is.
-* Changed: the exposure scan names the PHP files it finds in the uploads folder (their paths inside uploads, at most 20), and says where uploads are served from so Relvato can tell whether the server refuses to run PHP there. Never their contents.
 
 = Earlier versions =
 * The full history is at https://www.relvato.com/changelog
